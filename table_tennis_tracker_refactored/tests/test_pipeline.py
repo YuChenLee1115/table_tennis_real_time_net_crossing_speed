@@ -308,6 +308,19 @@ def test_quit_key_works_while_the_camera_stalls(capture, pressed_keys):
     assert pressed_keys == []
 
 
+@pytest.mark.filterwarnings('ignore::pytest.PytestUnhandledThreadExceptionWarning')
+def test_session_ends_when_the_reader_thread_dies(capture, pressed_keys, monkeypatch, capsys):
+    def fail(self):
+        raise RuntimeError('camera driver failed')
+
+    monkeypatch.setattr(capture, 'read', fail)
+    # 若迴圈未自行結束，第四次讀取逾時後以 q 鍵離開
+    keys = iter([-1] * 3)
+    monkeypatch.setattr(cv2, 'waitKey', lambda delay: next(keys, ord('q')))
+    TableTennisTracker(create_default_config(), 0).run()
+    assert 'Camera error or stream ended.' in capsys.readouterr().out
+
+
 @pytest.mark.parametrize('ending', ['end_of_stream', 'quit', 'interrupt'])
 def test_pending_speeds_are_exported_once_at_the_end(capture, pressed_keys, monkeypatch, ending):
     capture.frames = [make_frame()] * 5

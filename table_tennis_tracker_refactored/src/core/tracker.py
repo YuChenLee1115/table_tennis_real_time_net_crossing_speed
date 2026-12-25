@@ -434,7 +434,7 @@ class TableTennisTracker:
                         self.config.debug_mode
                     )
                     cv2.imshow(window_name, display_frame)
-                elif not self.frame_reader.running:
+                elif not (self.frame_reader.running and self.frame_reader.thread.is_alive()):  # 否則只是暫時停頓
                     if self.use_video_file:
                         print("Video ended or frame read error.")
                     else:
