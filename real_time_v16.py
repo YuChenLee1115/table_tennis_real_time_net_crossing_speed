@@ -13,6 +13,7 @@ import matplotlib
 matplotlib.use("Agg") # Must be before importing pyplot
 import matplotlib.pyplot as plt
 import os
+import sys
 import csv
 import threading
 import queue
@@ -128,7 +129,8 @@ class FrameReader:
         self.video_source = video_source
         self.target_fps = target_fps
         self.use_video_file = use_video_file
-        self.cap = cv2.VideoCapture(self.video_source, cv2.CAP_AVFOUNDATION)
+        backend = cv2.CAP_AVFOUNDATION if sys.platform == "darwin" else cv2.CAP_ANY
+        self.cap = cv2.VideoCapture(self.video_source, backend)
         self._configure_capture(frame_width, frame_height)
 
         self.frame_queue = queue.Queue(maxsize=FRAME_QUEUE_SIZE)
@@ -141,6 +143,8 @@ class FrameReader:
 
         if not self.use_video_file and (self.actual_fps <= 0 or self.actual_fps > 1000):
              self.actual_fps = self.target_fps
+        if self.actual_fps <= 0:
+            raise IOError(f"No valid frame rate for video source: {self.video_source}")
 
     def _configure_capture(self, frame_width, frame_height):
         if not self.use_video_file:
@@ -151,14 +155,17 @@ class FrameReader:
             raise IOError(f"Cannot open video source: {self.video_source}")
 
     def _read_frames(self):
+        frames_read = 0
         while self.running:
             if not self.frame_queue.full():
                 ret, frame = self.cap.read()
                 if not ret:
                     self.running = False
-                    self.frame_queue.put((False, None))
+                    self.frame_queue.put((False, None, None))
                     break
-                self.frame_queue.put((True, frame))
+                frames_read += 1
+                frame_time = frames_read / self.actual_fps if self.use_video_file else time.monotonic()
+                self.frame_queue.put((True, frame, frame_time))
             else:
                 time.sleep(1.0 / (self.target_fps * 2))
 
@@ -170,7 +177,7 @@ class FrameReader:
         try:
             return self.frame_queue.get(timeout=1.0)
         except queue.Empty:
-            return False, None
+            return False, None, None
 
     def stop(self):
         self.running = False
@@ -217,14 +224,14 @@ class PingPongSpeedTracker:
 
         self.trajectory = deque(maxlen=MAX_TRAJECTORY_POINTS)
         self.current_ball_speed_kmh = 0
-        self.last_detection_timestamp = time.time()
+        self.frame_time = 0.0 # Capture time (s) of the frame being processed
+        self.last_detection_timestamp = 0.0
 
         self.prev_frames_gray_roi = deque(maxlen=MAX_PREV_FRAMES_FMO)
         self.opening_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, OPENING_KERNEL_SIZE_FMO)
         self.closing_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, CLOSING_KERNEL_SIZE_FMO)
 
         self.frame_counter = 0
-        self.last_frame_timestamp_for_fps = time.time()
         self.frame_timestamps_for_fps = deque(maxlen=MAX_FRAME_TIMES_FPS_CALC)
 
         self.center_x_global = self.frame_width // 2
@@ -294,7 +301,6 @@ class PingPongSpeedTracker:
             if elapsed_time > 0:
                 measured_fps = (len(self.frame_timestamps_for_fps) - 1) / elapsed_time
                 self.display_fps = (1 - FPS_SMOOTHING_FACTOR) * self.display_fps + FPS_SMOOTHING_FACTOR * measured_fps
-        self.last_frame_timestamp_for_fps = now
 
     def _preprocess_frame(self, frame):
         roi_sub_frame = frame[self.roi_top_y:self.roi_bottom_y, self.roi_start_x:self.roi_end_x]
@@ -325,7 +331,6 @@ class PingPongSpeedTracker:
         for i in range(1, num_labels):
             area = stats[i, cv2.CC_STAT_AREA]
             if MIN_BALL_AREA_PX < area < MAX_BALL_AREA_PX:
-                x_roi, y_roi = stats[i, cv2.CC_STAT_LEFT], stats[i, cv2.CC_STAT_TOP]
                 w_roi, h_roi = stats[i, cv2.CC_STAT_WIDTH], stats[i, cv2.CC_STAT_HEIGHT]
                 cx_roi, cy_roi = centroids[i]
                 circularity = 0; contour_to_store = None
@@ -348,10 +353,8 @@ class PingPongSpeedTracker:
         cx_global = cx_roi + self.roi_start_x
         cy_global = cy_roi + self.roi_top_y
         
-        current_timestamp = time.monotonic()
-        if self.use_video_file: current_timestamp = self.frame_counter / self.actual_fps
-        
-        self.last_detection_timestamp = time.monotonic()
+        current_timestamp = self.frame_time
+        self.last_detection_timestamp = current_timestamp
         self.trajectory.append((cx_global, cy_global, current_timestamp))
         
         if self.debug_mode:
@@ -487,9 +490,7 @@ class PingPongSpeedTracker:
         if not self.is_counting_active or self.output_generated_for_session:
             return
 
-        current_processing_time = time.monotonic()
-        if self.use_video_file: current_processing_time = self.frame_counter / self.actual_fps
-
+        current_processing_time = self.frame_time
         processed_event_this_cycle = False
         
         temp_event_list = sorted(list(self.event_buffer_center_cross), key=lambda e: e.timestamp)
@@ -594,9 +595,6 @@ class PingPongSpeedTracker:
                 self.current_ball_speed_kmh = (1 - SPEED_SMOOTHING_FACTOR) * self.current_ball_speed_kmh + \
                                            SPEED_SMOOTHING_FACTOR * speed_kmh
             else: self.current_ball_speed_kmh = speed_kmh
-            
-            if self.debug_mode and speed_kmh > 1:
-                 pass
         else: self.current_ball_speed_kmh *= (1 - SPEED_SMOOTHING_FACTOR)
 
     def _calculate_real_distance_cm_global(self, x1_g, y1_g, x2_g, y2_g):
@@ -618,30 +616,25 @@ class PingPongSpeedTracker:
         speeds_copy = list(self.collected_net_speeds)
         times_copy = list(self.collected_relative_times)
         session_id_copy = self.count_session_id
-        self.file_writer_executor.submit(self._create_output_files, speeds_copy, times_copy, session_id_copy)
+        target = self.video_file_path if self.use_video_file and self.video_file_path else OUTPUT_DATA_FOLDER
+        future = self.file_writer_executor.submit(self._create_output_files, speeds_copy, times_copy, session_id_copy)
+        future.add_done_callback(lambda done: self._report_write_error(done, session_id_copy, target))
+
+    def _report_write_error(self, future, session_id, target):
+        error = future.exception()
+        if error is not None:
+            print(f"ERROR: Output files for session {session_id} were not saved (target: '{target}'): {error!r}")
 
     def _create_output_files(self, net_speeds, relative_times, session_id):
         if not net_speeds: return
 
-        output_dir_path = ""
-        base_filename = ""
-
+        timestamp_str = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         if self.use_video_file and self.video_file_path:
-            try:
-                output_dir_path = os.path.dirname(self.video_file_path)
-                video_filename_stem = os.path.splitext(os.path.basename(self.video_file_path))[0]
-                parts = video_filename_stem.split('_')
-                if len(parts) >= 2:
-                    base_filename = f"{parts[0]}_{parts[1]}"
-                else:
-                    base_filename = video_filename_stem
-                print(f"Video mode: Saving files with prefix '{base_filename}' to '{output_dir_path}'")
-            except Exception as e:
-                print(f"Error parsing video file path. Falling back to default naming. Error: {e}")
-                self.use_video_file = False
-
-        if not self.use_video_file or not self.video_file_path:
-            timestamp_str = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            output_dir_path = os.path.dirname(self.video_file_path)
+            video_filename_stem = os.path.splitext(os.path.basename(self.video_file_path))[0]
+            base_filename = f"{video_filename_stem}_session{session_id}_{timestamp_str}"
+            print(f"Video mode: Saving files with prefix '{base_filename}' to '{output_dir_path}'")
+        else:
             output_dir_path = f"{OUTPUT_DATA_FOLDER}/{timestamp_str}"
             os.makedirs(output_dir_path, exist_ok=True)
             base_filename = f"speed_data_{timestamp_str}"
@@ -697,9 +690,8 @@ class PingPongSpeedTracker:
                 cv2.polylines(vis_frame, [pts], isClosed=False, color=TRAJECTORY_COLOR_BGR, thickness=2)
         if frame_data_obj.ball_position_in_roi and frame_data_obj.roi_sub_frame is not None:
             cx_roi, cy_roi = frame_data_obj.ball_position_in_roi
-            cv2.circle(frame_data_obj.roi_sub_frame, (cx_roi, cy_roi), 5, BALL_COLOR_BGR, -1)
             if frame_data_obj.ball_contour_in_roi is not None:
-                cv2.drawContours(frame_data_obj.roi_sub_frame, [frame_data_obj.ball_contour_in_roi], 0, CONTOUR_COLOR_BGR, 2)
+                cv2.drawContours(vis_frame, [frame_data_obj.ball_contour_in_roi], 0, CONTOUR_COLOR_BGR, 2, offset=(self.roi_start_x, self.roi_top_y))
             cx_global_vis = cx_roi + self.roi_start_x; cy_global_vis = cy_roi + self.roi_top_y
             cv2.circle(vis_frame, (cx_global_vis, cy_global_vis), 8, BALL_COLOR_BGR, -1)
         cv2.putText(vis_frame, f"Speed: {frame_data_obj.current_ball_speed_kmh:.1f} km/h", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, FONT_SCALE_VIS, SPEED_TEXT_COLOR_BGR, FONT_THICKNESS_VIS)
@@ -714,12 +706,13 @@ class PingPongSpeedTracker:
         return vis_frame
 
     def _check_timeout_and_reset(self):
-        if time.monotonic() - self.last_detection_timestamp > self.detection_timeout_s:
+        if self.frame_time - self.last_detection_timestamp > self.detection_timeout_s:
             self.trajectory.clear()
             self.current_ball_speed_kmh = 0
 
-    def process_single_frame(self, frame):
+    def process_single_frame(self, frame, frame_time):
         self.frame_counter += 1
+        self.frame_time = frame_time
         self._update_display_fps()
             
         roi_sub_frame, gray_roi_for_fmo = self._preprocess_frame(frame)
@@ -780,18 +773,18 @@ class PingPongSpeedTracker:
 
         try:
             while self.running:
-                ret, frame = self.reader.read()
-                if not ret or frame is None:
+                ret, frame, frame_time = self.reader.read()
+                if ret:
+                    frame_data_obj = self.process_single_frame(frame, frame_time)
+                    display_frame = self._draw_visualizations(frame_data_obj.frame, frame_data_obj)
+                    cv2.imshow(window_name, display_frame)
+                elif not (self.reader.running and self.reader.thread.is_alive()): # Otherwise only a stall: keep waiting
                     if self.use_video_file: print("Video ended or frame read error.")
                     else: print("Camera error or stream ended.")
                     if self.is_counting_active and self.collected_net_speeds and not self.output_generated_for_session:
                         print("End of stream with pending data. Generating output.")
                         self._generate_outputs_async(); self.output_generated_for_session = True
                     break
-                
-                frame_data_obj = self.process_single_frame(frame)
-                display_frame = self._draw_visualizations(frame_data_obj.frame, frame_data_obj)
-                cv2.imshow(window_name, display_frame)
                 
                 key = cv2.waitKey(1) & 0xFF
                 if key == ord('q') or key == 27: # ESC

@@ -11,9 +11,7 @@ import time
 import datetime
 from collections import deque
 import math
-import matplotlib
-matplotlib.use("TkAgg")
-import matplotlib.pyplot as plt
+from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 import os
@@ -22,7 +20,6 @@ import threading
 import queue
 import concurrent.futures
 from PIL import Image, ImageTk
-import json
 
 # —— 全局參數配置 (These serve as initial defaults for the GUI) ——
 DEFAULT_CAMERA_INDEX = 0
@@ -108,11 +105,10 @@ class FrameData:
 
 class EventRecord:
     """Record for potential center line crossing events."""
-    def __init__(self, ball_x_global, timestamp, speed_kmh, predicted=False):
+    def __init__(self, ball_x_global, timestamp, speed_kmh):
         self.ball_x_global = ball_x_global
         self.timestamp = timestamp
         self.speed_kmh = speed_kmh
-        self.predicted = predicted
         self.processed = False
 
 class FrameReader:
@@ -165,14 +161,19 @@ class FrameReader:
             raise IOError(f"Cannot open video source: {self.video_source}")
 
     def _read_frames(self):
+        video_fps = self.actual_fps if self.actual_fps > 0 else self.target_fps
+        frames_read = 0
         while self.running:
             if not self.frame_queue.full():
                 ret, frame = self.cap.read()
                 if not ret:
                     self.running = False
-                    self.frame_queue.put((False, None)) # Signal end
+                    self.frame_queue.put((False, None, None)) # Signal end
                     break
-                self.frame_queue.put((True, frame))
+                frames_read += 1
+                # Video files: time from frame number and FPS; cameras: time of capture
+                frame_time = frames_read / video_fps if self.use_video_file else time.monotonic()
+                self.frame_queue.put((True, frame, frame_time))
             else:
                 time.sleep(1.0 / (self.target_fps * 2)) # Sleep if queue is full
 
@@ -182,9 +183,9 @@ class FrameReader:
 
     def read(self):
         try:
-            return self.frame_queue.get(timeout=1.0) # Timeout to prevent blocking indefinitely
+            return self.frame_queue.get_nowait() # Called on the Tk thread, must not wait
         except queue.Empty:
-            return False, None
+            return False, None, None
 
     def stop(self):
         self.running = False
@@ -228,8 +229,6 @@ class Core_PingPongSpeedTracker:
 
         self.table_length_cm = table_length_cm
         self.detection_timeout_s = detection_timeout_s
-        # Nominal pixels_per_cm, perspective correction will refine this
-        self.pixels_per_cm_nominal = self.frame_width / self.table_length_cm if self.table_length_cm > 0 else 1
 
         # Use passed-in ROI ratios
         self.roi_start_x = int(self.frame_width * roi_start_ratio)
@@ -237,17 +236,19 @@ class Core_PingPongSpeedTracker:
         self.roi_top_y = 0 # Assuming ROI starts from the top of the frame
         self.roi_bottom_y = int(self.frame_height * roi_bottom_ratio)
         self.roi_height_px = self.roi_bottom_y - self.roi_top_y
+        if self.roi_end_x <= self.roi_start_x or self.roi_height_px <= 0:
+            raise ValueError(f"ROI is empty for a {self.frame_width}x{self.frame_height} frame: X({self.roi_start_x}-{self.roi_end_x}), Y({self.roi_top_y}-{self.roi_bottom_y})")
 
         self.trajectory = deque(maxlen=MAX_TRAJECTORY_POINTS)
         self.current_ball_speed_kmh = 0
-        self.last_detection_timestamp = time.time() # Use time.monotonic for intervals
+        self.frame_time = 0.0 # Capture time (s) of the frame being processed
+        self.last_detection_timestamp = 0.0
 
         self.prev_frames_gray_roi = deque(maxlen=MAX_PREV_FRAMES_FMO)
         self.opening_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, OPENING_KERNEL_SIZE_FMO)
         self.closing_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, CLOSING_KERNEL_SIZE_FMO)
 
         self.frame_counter = 0
-        self.last_frame_timestamp_for_fps = time.monotonic() # Use monotonic for FPS calc
         self.frame_timestamps_for_fps = deque(maxlen=MAX_FRAME_TIMES_FPS_CALC)
 
         self.center_x_global = self.frame_width // 2
@@ -273,6 +274,7 @@ class Core_PingPongSpeedTracker:
         
         self.running = False # This seems to be for the FrameReader, tracker itself doesn't have a run loop
         self.file_writer_executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+        self.export_jobs = [] # (session_id, output folder, future), reported and removed by the GUI
 
         self.ball_on_left_of_center = False 
         self.last_committed_crossing_time = 0 
@@ -303,34 +305,14 @@ class Core_PingPongSpeedTracker:
 
     def _create_perspective_lookup_table(self):
         self.perspective_lookup_px_to_cm = {}
-        # Ensure roi_height_px is positive before creating range
-        if self.roi_height_px <=0:
-            print("Warning: ROI height is zero or negative. Perspective lookup table will be empty.")
-            # Provide a fallback default ratio if table is empty
-            self.perspective_lookup_px_to_cm[0] = self.table_length_cm / self.frame_width if self.frame_width > 0 else 1
-            return
-
         for y_in_roi_rounded in range(0, self.roi_height_px + 1, 10): # Step by 10px for LUT
             self.perspective_lookup_px_to_cm[y_in_roi_rounded] = self._get_pixel_to_cm_ratio(y_in_roi_rounded + self.roi_top_y)
 
     def _get_pixel_to_cm_ratio(self, y_global):
         y_eff = min(y_global, self.roi_bottom_y) 
-        if self.roi_bottom_y == 0:  # Avoid division by zero if ROI bottom is at top of frame
-            relative_y = 0.5 # Assume mid-point if ROI height is zero (should not happen with valid ROI)
-        else: 
-            relative_y = np.clip(y_eff / self.roi_bottom_y, 0.0, 1.0)
-
+        relative_y = np.clip(y_eff / self.roi_bottom_y, 0.0, 1.0)
         current_width_cm = self.far_side_width_cm * (1 - relative_y) + self.near_side_width_cm * relative_y
-        
-        roi_width_px = self.roi_end_x - self.roi_start_x
-        if roi_width_px <= 0: # Avoid division by zero if ROI width is zero
-            return self.pixels_per_cm_nominal # Fallback to nominal if ROI width invalid
-
-        if current_width_cm > 0:
-            pixel_to_cm_ratio = current_width_cm / roi_width_px
-        else: # Fallback if calculated width is zero (e.g. if far and near are zero)
-            pixel_to_cm_ratio = self.pixels_per_cm_nominal
-        return pixel_to_cm_ratio
+        return current_width_cm / (self.roi_end_x - self.roi_start_x)
 
     def _update_display_fps(self):
         if self.use_video_file:
@@ -347,30 +329,11 @@ class Core_PingPongSpeedTracker:
             # else: display_fps remains unchanged
     
     def _preprocess_frame(self, frame):
-        # Ensure ROI coordinates are within frame bounds
-        eff_roi_top_y = max(0, self.roi_top_y)
-        eff_roi_bottom_y = min(self.frame_height, self.roi_bottom_y)
-        eff_roi_start_x = max(0, self.roi_start_x)
-        eff_roi_end_x = min(self.frame_width, self.roi_end_x)
-
-        if eff_roi_bottom_y <= eff_roi_top_y or eff_roi_end_x <= eff_roi_start_x:
-            # print("Warning: Invalid ROI dimensions after clamping. Using full frame for preprocessing.")
-            # Fallback to a small default ROI or handle error appropriately
-            # For now, let's create a dummy sub_frame if ROI is invalid to prevent crash
-            # A better solution might be to flag an error or use full frame
-            roi_sub_frame = frame[0:1, 0:1] # Dummy small ROI
-        else:
-            roi_sub_frame = frame[eff_roi_top_y:eff_roi_bottom_y, eff_roi_start_x:eff_roi_end_x]
-
-        if roi_sub_frame.size == 0: # Check if sub_frame is empty
-             # This can happen if ROI is outside frame; return a dummy gray_roi
-            gray_roi_blurred = np.zeros((1,1), dtype=np.uint8)
-        else:
-            gray_roi = cv2.cvtColor(roi_sub_frame, cv2.COLOR_BGR2GRAY)
-            gray_roi_blurred = cv2.GaussianBlur(gray_roi, (5, 5), 0)
-        
+        roi_sub_frame = frame[self.roi_top_y:self.roi_bottom_y, self.roi_start_x:self.roi_end_x]
+        gray_roi = cv2.cvtColor(roi_sub_frame, cv2.COLOR_BGR2GRAY)
+        gray_roi_blurred = cv2.GaussianBlur(gray_roi, (5, 5), 0)
         self.prev_frames_gray_roi.append(gray_roi_blurred)
-        return roi_sub_frame, gray_roi_blurred # gray_roi_blurred is now always defined
+        return roi_sub_frame, gray_roi_blurred
 
     def _detect_fmo(self):
         if len(self.prev_frames_gray_roi) < 3: 
@@ -378,11 +341,6 @@ class Core_PingPongSpeedTracker:
         
         f1, f2, f3 = self.prev_frames_gray_roi[-3], self.prev_frames_gray_roi[-2], self.prev_frames_gray_roi[-1]
         
-        # Ensure frames have compatible shapes for absdiff
-        if not (f1.shape == f2.shape == f3.shape and f1.size > 0):
-            # print("FMO detection: Frame shape mismatch or empty frame in buffer.")
-            return None # Cannot perform diff
-
         diff1 = cv2.absdiff(f1, f2)
         diff2 = cv2.absdiff(f2, f3)
         motion_mask = cv2.bitwise_and(diff1, diff2)
@@ -412,7 +370,6 @@ class Core_PingPongSpeedTracker:
         for i in range(1, num_labels): # Skip background label 0
             area = stats[i, cv2.CC_STAT_AREA]
             if self.min_ball_area_px < area < self.max_ball_area_px:
-                x_roi, y_roi = stats[i, cv2.CC_STAT_LEFT], stats[i, cv2.CC_STAT_TOP]
                 w_roi, h_roi = stats[i, cv2.CC_STAT_WIDTH], stats[i, cv2.CC_STAT_HEIGHT]
                 cx_roi, cy_roi = centroids[i]
                 
@@ -446,11 +403,8 @@ class Core_PingPongSpeedTracker:
         cx_global = cx_roi + self.roi_start_x
         cy_global = cy_roi + self.roi_top_y
         
-        current_timestamp = time.monotonic() # Always use monotonic for time differences
-        if self.use_video_file: # If video file, timestamp is based on frame number and FPS
-            current_timestamp = self.frame_counter / self.actual_fps if self.actual_fps > 0 else self.frame_counter / self.target_fps
-        
-        self.last_detection_timestamp = time.monotonic() # Update last detection time
+        current_timestamp = self.frame_time
+        self.last_detection_timestamp = current_timestamp
         self.trajectory.append((cx_global, cy_global, current_timestamp))
         
         if self.debug_mode:
@@ -513,15 +467,10 @@ class Core_PingPongSpeedTracker:
         return max(candidates, key=lambda b: b['score'])
 
     def _record_potential_crossing(self, ball_x_global, ball_y_global, current_timestamp):
-        """與 real_time_v14.py 完全一致的穿越記錄邏輯"""
+        """右到左穿越記錄邏輯，與 real_time_v14.py 相同，但不含預測事件，也不檢查 net_crossing_direction"""
         if not self.is_counting_active:
             self.last_ball_x_global = ball_x_global
             return
-
-        # For this example, we assume 'right_to_left' or 'both' is active
-        # if self.net_crossing_direction not in ['right_to_left', 'both']:
-        #     self.last_ball_x_global = ball_x_global
-        #     return
 
         # Cooldown based on the last *committed* crossing
         if current_timestamp - self.last_committed_crossing_time < self.EFFECTIVE_CROSSING_COOLDOWN_S:
@@ -545,7 +494,7 @@ class Core_PingPongSpeedTracker:
                 print(f"DEBUG REC: Strict R-L Actual Crossing Detected. PrevX: {self.last_ball_x_global:.1f}, CurrX: {ball_x_global:.1f}. Speed: {self.current_ball_speed_kmh:.1f}")
 
         if crossed_r_to_l_strictly and self.current_ball_speed_kmh > 0.1: # Minimal speed to be considered a valid crossing
-            event = EventRecord(ball_x_global, current_timestamp, self.current_ball_speed_kmh, predicted=False)
+            event = EventRecord(ball_x_global, current_timestamp, self.current_ball_speed_kmh)
             self.event_buffer_center_cross.append(event)
             if self.debug_mode: 
                 print(f"DEBUG REC: Added ACTUAL event to buffer. Buffer size: {len(self.event_buffer_center_cross)}")
@@ -561,37 +510,30 @@ class Core_PingPongSpeedTracker:
             self.ball_on_left_of_center = False
         
         self.last_ball_x_global = ball_x_global
-        # Prediction logic (simplified or omitted for brevity in this snippet, but was in original)
-
 
     def _process_crossing_events(self):
         if not self.is_counting_active or self.output_generated_for_session:
             return
 
-        current_processing_time = time.monotonic()
-        if self.use_video_file: 
-            current_processing_time = self.frame_counter / self.actual_fps if self.actual_fps > 0 else self.frame_counter / self.target_fps
+        current_processing_time = self.frame_time
 
-        processed_event_this_cycle = False
-        
         # Sort events by timestamp to process chronologically
         temp_event_list = sorted(list(self.event_buffer_center_cross), key=lambda e: e.timestamp)
         new_event_buffer = deque(maxlen=EVENT_BUFFER_SIZE_CENTER_CROSS) # To rebuild the buffer
 
         committed_event_ts = -1 # Timestamp of the event committed in this cycle
 
-        # --- Stage 1: Try to commit an ACTUAL (non-predicted) event ---
-        actual_event_to_commit = None
-        for event_idx, event in enumerate(temp_event_list):
+        # --- Stage 1: Try to commit an event ---
+        event_to_commit = None
+        for event in temp_event_list:
             if event.processed: continue # Already handled
-            if not event.predicted: # Is an actual crossing event
-                # Check cooldown against last *committed* crossing
-                if event.timestamp - self.last_committed_crossing_time >= self.EFFECTIVE_CROSSING_COOLDOWN_S:
-                    actual_event_to_commit = event
-                    break 
+            # Check cooldown against last *committed* crossing
+            if event.timestamp - self.last_committed_crossing_time >= self.EFFECTIVE_CROSSING_COOLDOWN_S:
+                event_to_commit = event
+                break 
         
-        if actual_event_to_commit:
-            event = actual_event_to_commit
+        if event_to_commit:
+            event = event_to_commit
             if len(self.collected_net_speeds) < self.max_net_speeds_to_collect:
                 if not self.timing_started_for_session:
                     self.timing_started_for_session = True
@@ -610,7 +552,6 @@ class Core_PingPongSpeedTracker:
                     print(f"--- COMMITTED ACTUAL Event #{len(self.collected_net_speeds)}: Speed {event.speed_kmh:.1f} at Rel.T {relative_time:.2f}s. Cooldown from {event.timestamp:.3f} ---")
                 
                 event.processed = True
-                processed_event_this_cycle = True
                 committed_event_ts = event.timestamp
                 
                 if self.crossing_callback:
@@ -618,23 +559,18 @@ class Core_PingPongSpeedTracker:
             else: # Max speeds collected, but mark event as processed to prevent re-evaluation
                 event.processed = True 
         
-        # Stage 2: Prediction logic (omitted for brevity, but was in original)
-
-        # --- Stage 3: Clean up buffer ---
+        # --- Stage 2: Clean up buffer ---
         # If an event was committed, invalidate nearby (in time) unprocessed events
         if committed_event_ts > 0:
             for event_in_list in temp_event_list:
                 if not event_in_list.processed and abs(event_in_list.timestamp - committed_event_ts) < self.EFFECTIVE_CROSSING_COOLDOWN_S / 2.0:
                     event_in_list.processed = True # Nullify events too close to a committed one
                     if self.debug_mode: 
-                        print(f"DEBUG PROC: Nullified nearby event (Pred: {event_in_list.predicted}, T: {event_in_list.timestamp:.3f}) due to commit at {committed_event_ts:.3f}")
+                        print(f"DEBUG PROC: Nullified nearby event (T: {event_in_list.timestamp:.3f}) due to commit at {committed_event_ts:.3f}")
         
         # Rebuild buffer with events that are not processed and not too old
         for event_in_list in temp_event_list:
-            # Keep if not processed AND (it's recent OR it's a future predicted event)
-            if not event_in_list.processed and \
-               ( (current_processing_time - event_in_list.timestamp < 2.0) or \
-                 (event_in_list.predicted and event_in_list.timestamp > current_processing_time) ):
+            if not event_in_list.processed and current_processing_time - event_in_list.timestamp < 2.0:
                 new_event_buffer.append(event_in_list)
         self.event_buffer_center_cross = new_event_buffer
 
@@ -687,11 +623,6 @@ class Core_PingPongSpeedTracker:
         y2_roi_rounded = round(y2_roi / 10) * 10
         
         # Get pixel_to_cm ratio from lookup table, with fallback to direct calculation if key not found
-        # or if ROI is not well-defined.
-        default_ratio = self.pixels_per_cm_nominal 
-        if self.perspective_lookup_px_to_cm: # Check if LUT is not empty
-            default_ratio = next(iter(self.perspective_lookup_px_to_cm.values())) # Get a typical value from LUT
-
         ratio1 = self.perspective_lookup_px_to_cm.get(y1_roi_rounded, self._get_pixel_to_cm_ratio(y1_g))
         ratio2 = self.perspective_lookup_px_to_cm.get(y2_roi_rounded, self._get_pixel_to_cm_ratio(y2_g))
         
@@ -702,7 +633,7 @@ class Core_PingPongSpeedTracker:
         return real_distance_cm
 
     def _check_timeout_and_reset(self):
-        if time.monotonic() - self.last_detection_timestamp > self.detection_timeout_s:
+        if self.frame_time - self.last_detection_timestamp > self.detection_timeout_s:
             self.trajectory.clear()
             self.current_ball_speed_kmh = 0
             self.last_ball_x_global = None # Reset last known x position as well
@@ -757,146 +688,125 @@ class Core_PingPongSpeedTracker:
         player_id_copy = self.current_player_id
         test_mode_copy = self.current_test_mode
         
-        self.file_writer_executor.submit(self._create_output_files, 
-                                         speeds_copy, times_copy, 
-                                         session_id_copy, player_id_copy, test_mode_copy,
-                                         output_folder_base) # Pass it to the target method
+        future = self.file_writer_executor.submit(self._create_output_files, 
+                                                  speeds_copy, times_copy, 
+                                                  session_id_copy, player_id_copy, test_mode_copy,
+                                                  output_folder_base) # Pass it to the target method
+        self.export_jobs.append((session_id_copy, output_folder_base, future))
 
     def _create_output_files(self, net_speeds, relative_times, session_id, 
                              player_id="", test_mode="", output_folder_base=OUTPUT_DATA_FOLDER): # Accepts base folder
-        try:
-            if not net_speeds: return
+        """Write CSV, TXT and chart; return their directory. The CSV comes first because it holds the raw data."""
+        timestamp_str = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        # Use the provided output_folder_base
+        output_dir_path = os.path.join(output_folder_base, timestamp_str) # Use os.path.join
+        os.makedirs(output_dir_path, exist_ok=True)
 
-            timestamp_str = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-            # Use the provided output_folder_base
-            output_dir_path = os.path.join(output_folder_base, timestamp_str) # Use os.path.join
-            os.makedirs(output_dir_path, exist_ok=True)
+        if player_id and test_mode:
+            filename_base = f"speed_data_{player_id}_{test_mode}_{timestamp_str}"
+        else:
+            filename_base = f"speed_data_{timestamp_str}"
 
+        avg_speed = sum(net_speeds) / len(net_speeds)
+        max_speed = max(net_speeds)
+        min_speed = min(net_speeds)
+
+        # CSV
+        csv_filename = os.path.join(output_dir_path, f'{filename_base}.csv')
+        with open(csv_filename, 'w', newline='') as f:
+            writer = csv.writer(f)
+            header = ['Point Number', 'Relative Time (s)', 'Speed (km/h)']
+            if player_id: header = ['Player ID'] + header
+            if test_mode: header = ['Test Mode'] + header
+            header = ['Session ID', 'File Timestamp'] + header
+            writer.writerow(header)
+
+            for i, (t, s) in enumerate(zip(relative_times, net_speeds)):
+                row = [i+1, f"{t:.2f}", f"{s:.1f}"]
+                if player_id: row = [player_id] + row
+                if test_mode: row = [test_mode] + row
+                row = [session_id, timestamp_str] + row
+                writer.writerow(row)
+
+            writer.writerow([]) # Spacer
+            writer.writerow(['Statistic', 'Value'])
+            if player_id: writer.writerow(['Player ID', player_id])
+            if test_mode: writer.writerow(['Test Mode', test_mode])
+            writer.writerow(['Session ID', session_id])
+            writer.writerow(['Total Points', len(net_speeds)])
+            writer.writerow(['Average Speed (km/h)', f"{avg_speed:.1f}"])
+            writer.writerow(['Maximum Speed (km/h)', f"{max_speed:.1f}"])
+            writer.writerow(['Minimum Speed (km/h)', f"{min_speed:.1f}"])
+        print(f"   CSV:   {filename_base}.csv")
+
+        # TXT
+        txt_filename = os.path.join(output_dir_path, f'{filename_base}.txt')
+        with open(txt_filename, 'w') as f:
             if player_id and test_mode:
-                filename_base = f"speed_data_{player_id}_{test_mode}_{timestamp_str}"
-            else:
-                filename_base = f"speed_data_{timestamp_str}"
+                f.write(f"Net Speeds - Player: {player_id} | Mode: {test_mode}\n")
+            f.write(f"Session {session_id} - {timestamp_str}\n")
+            f.write("---------------------------------------\n")
+            f.write("Rel. Time (s) | Speed (km/h)\n")
+            f.write("---------------------------------------\n")
+            for t, s in zip(relative_times, net_speeds):
+                f.write(f"{t:>13.2f} | {s:>12.1f}\n")
+            f.write("---------------------------------------\n")
+            if player_id: f.write(f"Player ID: {player_id}\n")
+            if test_mode: f.write(f"Test Mode: {test_mode}\n")
+            f.write(f"Session ID: {session_id}\n")
+            f.write(f"Total Points: {len(net_speeds)}\n")
+            f.write(f"Average Speed: {avg_speed:.1f} km/h\n")
+            f.write(f"Maximum Speed: {max_speed:.1f} km/h\n")
+            f.write(f"Minimum Speed: {min_speed:.1f} km/h\n")
+        print(f"   Text:  {filename_base}.txt")
 
-            avg_speed = sum(net_speeds) / len(net_speeds) if net_speeds else 0
-            max_speed = max(net_speeds) if net_speeds else 0
-            min_speed = min(net_speeds) if net_speeds else 0
+        # Chart: this runs in a worker thread, so draw with Agg directly instead of pyplot
+        chart_filename = os.path.join(output_dir_path, f'{filename_base}.png')
+        fig = Figure(figsize=(12, 7))
+        FigureCanvasAgg(fig)
+        ax = fig.add_subplot(111)
+        ax.plot(relative_times, net_speeds, 'o-', linewidth=2, markersize=6, label='Speed (km/h)')
+        ax.axhline(y=avg_speed, color='r', linestyle='--', label=f'Average: {avg_speed:.1f} km/h')
 
-            # Chart
-            try:
-                chart_filename = os.path.join(output_dir_path, f'{filename_base}.png')
-                plt.figure(figsize=(12, 7))
-                plt.plot(relative_times, net_speeds, 'o-', linewidth=2, markersize=6, label='Speed (km/h)')
-                if net_speeds: # Only plot avg_speed if there's data
-                    plt.axhline(y=avg_speed, color='r', linestyle='--', label=f'Average: {avg_speed:.1f} km/h')
-                
-                for t, s in zip(relative_times, net_speeds): 
-                    plt.annotate(f"{s:.1f}", (t, s), textcoords="offset points", xytext=(0,10), ha='center', fontsize=8)
-                
-                title_parts = ["Net Crossing Speed"]
-                if player_id: title_parts.append(f"Player: {player_id}")
-                if test_mode: title_parts.append(f"Mode: {test_mode}")
-                title_parts.append(f"Session {session_id}")
-                plt.title(" - ".join(title_parts), fontsize=16)
-                
-                plt.xlabel('Relative Time (s)', fontsize=12)
-                plt.ylabel('Speed (km/h)', fontsize=12)
-                plt.grid(True, linestyle=':', alpha=0.7)
-                plt.legend()
-                
-                if relative_times:
-                    x_min, x_max = min(relative_times), max(relative_times)
-                    x_margin = (x_max - x_min) * 0.05 if len(relative_times) > 1 and x_max > x_min else 0.5
-                    plt.xlim(x_min - x_margin, x_max + x_margin)
-                if net_speeds:
-                    y_range = max_speed - min_speed if max_speed > min_speed else 10.0 # ensure y_range is float for calc
-                    y_min_plot = max(0, min_speed - y_range * 0.1)
-                    y_max_plot = max_speed + y_range * 0.1
-                    if y_max_plot <= y_min_plot : y_max_plot = y_min_plot + 10.0 # Ensure max > min
-                    plt.ylim(y_min_plot, y_max_plot)
+        for t, s in zip(relative_times, net_speeds):
+            ax.annotate(f"{s:.1f}", (t, s), textcoords="offset points", xytext=(0,10), ha='center', fontsize=8)
 
-                info_text_parts = [f"Count: {len(net_speeds)}"]
-                if net_speeds:
-                    info_text_parts.extend([f"Max: {max_speed:.1f}", f"Min: {min_speed:.1f} km/h"])
-                if player_id: info_text_parts.append(f"Player: {player_id}")
-                if test_mode: info_text_parts.append(f"Mode: {test_mode}")
-                plt.figtext(0.02, 0.02, " | ".join(info_text_parts), fontsize=9)
-                
-                plt.tight_layout(rect=[0, 0.03, 1, 0.95]) # Adjust for figtext
-                plt.savefig(chart_filename, dpi=150)
-                plt.close() # Close the figure to free memory
-                print(f"   📊 Chart: {filename_base}.png")
-            except Exception as e:
-                print(f"❌ Error creating chart: {e}")
+        title_parts = ["Net Crossing Speed"]
+        if player_id: title_parts.append(f"Player: {player_id}")
+        if test_mode: title_parts.append(f"Mode: {test_mode}")
+        title_parts.append(f"Session {session_id}")
+        ax.set_title(" - ".join(title_parts), fontsize=16)
 
-            # TXT
-            try:
-                txt_filename = os.path.join(output_dir_path, f'{filename_base}.txt')
-                with open(txt_filename, 'w') as f:
-                    if player_id and test_mode:
-                        f.write(f"Net Speeds - Player: {player_id} | Mode: {test_mode}\n")
-                    f.write(f"Session {session_id} - {timestamp_str}\n")
-                    f.write("---------------------------------------\n")
-                    f.write("Rel. Time (s) | Speed (km/h)\n")
-                    f.write("---------------------------------------\n")
-                    for t, s in zip(relative_times, net_speeds): 
-                        f.write(f"{t:>13.2f} | {s:>12.1f}\n")
-                    f.write("---------------------------------------\n")
-                    if player_id: f.write(f"Player ID: {player_id}\n")
-                    if test_mode: f.write(f"Test Mode: {test_mode}\n")
-                    f.write(f"Session ID: {session_id}\n")
-                    f.write(f"Total Points: {len(net_speeds)}\n")
-                    if net_speeds:
-                        f.write(f"Average Speed: {avg_speed:.1f} km/h\n")
-                        f.write(f"Maximum Speed: {max_speed:.1f} km/h\n")
-                        f.write(f"Minimum Speed: {min_speed:.1f} km/h\n")
-                print(f"   📄 Text:  {filename_base}.txt")
-            except Exception as e:
-                print(f"❌ Error creating text file: {e}")
+        ax.set_xlabel('Relative Time (s)', fontsize=12)
+        ax.set_ylabel('Speed (km/h)', fontsize=12)
+        ax.grid(True, linestyle=':', alpha=0.7)
+        ax.legend()
 
-            # CSV
-            try:
-                csv_filename = os.path.join(output_dir_path, f'{filename_base}.csv')
-                with open(csv_filename, 'w', newline='') as f:
-                    writer = csv.writer(f)
-                    header = ['Point Number', 'Relative Time (s)', 'Speed (km/h)']
-                    if player_id: header = ['Player ID'] + header
-                    if test_mode: header = ['Test Mode'] + header
-                    header = ['Session ID', 'File Timestamp'] + header
-                    writer.writerow(header)
+        x_min, x_max = min(relative_times), max(relative_times)
+        x_margin = (x_max - x_min) * 0.05 if x_max > x_min else 0.5
+        ax.set_xlim(x_min - x_margin, x_max + x_margin)
+        y_range = max_speed - min_speed if max_speed > min_speed else 10.0
+        ax.set_ylim(max(0, min_speed - y_range * 0.1), max_speed + y_range * 0.1)
 
-                    for i, (t, s) in enumerate(zip(relative_times, net_speeds)):
-                        row = [i+1, f"{t:.2f}", f"{s:.1f}"]
-                        if player_id: row = [player_id] + row
-                        if test_mode: row = [test_mode] + row
-                        row = [session_id, timestamp_str] + row
-                        writer.writerow(row)
-                    
-                    writer.writerow([]) # Spacer
-                    writer.writerow(['Statistic', 'Value'])
-                    if player_id: writer.writerow(['Player ID', player_id])
-                    if test_mode: writer.writerow(['Test Mode', test_mode])
-                    writer.writerow(['Session ID', session_id])
-                    writer.writerow(['Total Points', len(net_speeds)])
-                    if net_speeds:
-                        writer.writerow(['Average Speed (km/h)', f"{avg_speed:.1f}"])
-                        writer.writerow(['Maximum Speed (km/h)', f"{max_speed:.1f}"])
-                        writer.writerow(['Minimum Speed (km/h)', f"{min_speed:.1f}"])
-                print(f"   📈 CSV:   {filename_base}.csv")
-            except Exception as e:
-                print(f"❌ Error creating CSV file: {e}")
-            
-            print(f"📁 Output files saved to {output_dir_path}")
-            
-        except Exception as e:
-            print(f"❌ General error in _create_output_files: {e}")
+        info_text_parts = [f"Count: {len(net_speeds)}", f"Max: {max_speed:.1f}", f"Min: {min_speed:.1f} km/h"]
+        if player_id: info_text_parts.append(f"Player: {player_id}")
+        if test_mode: info_text_parts.append(f"Mode: {test_mode}")
+        fig.text(0.02, 0.02, " | ".join(info_text_parts), fontsize=9)
 
-    def process_single_frame(self, frame):
+        fig.tight_layout(rect=[0, 0.03, 1, 0.95]) # Adjust for the info text
+        fig.savefig(chart_filename, dpi=150)
+        print(f"   Chart: {filename_base}.png")
+
+        print(f"Output files saved to {output_dir_path}")
+        return output_dir_path
+
+    def process_single_frame(self, frame, frame_time):
         self.frame_counter += 1
+        self.frame_time = frame_time
         self._update_display_fps()
             
         roi_sub_frame, gray_roi_for_fmo = self._preprocess_frame(frame)
-        # motion_mask_roi can be None if FMO detection fails (e.g. shape mismatch)
-        motion_mask_roi = self._detect_fmo() if gray_roi_for_fmo.size > 0 else None # Avoid FMO on dummy gray_roi
+        motion_mask_roi = self._detect_fmo() # None until enough frames are buffered
         
         ball_pos_in_roi, ball_contour_in_roi = None, None
         ball_global_coords, ball_timestamp = None, None
@@ -907,10 +817,6 @@ class Core_PingPongSpeedTracker:
                 self._calculate_ball_speed()
                 if self.is_counting_active and ball_global_coords:
                     self._record_potential_crossing(ball_global_coords[0], ball_global_coords[1], ball_timestamp)
-            else: # No ball detected in this frame
-                self.last_ball_x_global = None # Reset if ball not found
-        else: # No motion mask (e.g., not enough frames for FMO or ROI issue)
-            self.last_ball_x_global = None
 
         self._check_timeout_and_reset() # Reset trajectory if ball lost for too long
         
@@ -1195,17 +1101,35 @@ class PingPongGUI:
         ttk.Button(action_frame, text="套用設定", command=self._apply_settings).pack(side=tk.LEFT, padx=5)
         ttk.Button(action_frame, text="還原預設值", command=self._reset_settings_to_defaults).pack(side=tk.LEFT, padx=5)
         
+    def _find_settings_error(self):
+        """檢查設定值，回傳錯誤訊息；全部有效時回傳 None"""
+        values = {}
+        for key, var in self.settings_vars.items():
+            try:
+                values[key] = var.get()
+            except tk.TclError: # Not a valid number
+                return f"參數 '{key}' 的值無效。請輸入數字。"
+
+        for key in ("target_fps", "table_length_cm", "max_net_speeds", "detection_timeout",
+                    "near_width_cm", "far_width_cm", "frame_width_hint", "frame_height_hint"):
+            if not values[key] > 0:
+                return f"參數 '{key}' 必須大於 0。"
+        if not 0 < values["min_ball_area"] < values["max_ball_area"]:
+            return "球面積必須符合 0 < 最小球面積 < 最大球面積。"
+        if not 0 <= values["min_ball_circularity"] <= 1:
+            return "最小球圓度必須介於 0 和 1 之間。"
+        if not 0 <= values["roi_start_ratio"] < values["roi_end_ratio"] <= 1:
+            return "ROI 比例必須符合 0 <= 起始X比例 < 結束X比例 <= 1。"
+        if not 0 < values["roi_bottom_ratio"] <= 1:
+            return "ROI 底部Y比例必須大於 0 且不超過 1。"
+        return None
+
     def _apply_settings(self):
         try:
-            # Validate and update internal variables.
-            # Basic validation: ensure numbers are numbers. More complex validation can be added.
-            for key, var in self.settings_vars.items():
-                if isinstance(var, (tk.IntVar, tk.DoubleVar)):
-                    try:
-                        var.get() # This will raise TclError if not a valid number
-                    except tk.TclError:
-                        messagebox.showerror("設定錯誤", f"參數 '{key}' 的值無效。請輸入數字。")
-                        return
+            settings_error = self._find_settings_error()
+            if settings_error:
+                messagebox.showerror("設定錯誤", settings_error)
+                return
             
             # Update count_var display if max_net_speeds changed
             current_collected = len(self.tracker.collected_net_speeds) if self.tracker else 0
@@ -1263,16 +1187,33 @@ class PingPongGUI:
         
     def _update_display(self): # Mostly unchanged
         if self.is_running and self.tracker and self.tracker.reader:
-            ret, frame = self.tracker.reader.read()
+            ret, frame, frame_time = self.tracker.reader.read()
             if ret and frame is not None:
-                frame_data = self.tracker.process_single_frame(frame)
+                frame_data = self.tracker.process_single_frame(frame, frame_time)
                 self._update_video_display(frame, frame_data)
                 self._update_data_displays(frame_data)
             elif not ret and self.tracker.reader.running == False: # Check if reader explicitly stopped
                 print("Video source ended or error.")
                 self._stop_video() # Gracefully stop
         
-        self.root.after(max(1, int(1000 / self.settings_vars["target_fps"].get() / 3)), self._update_display) # Dynamic refresh rate
+        # The settings fields may hold unfinished input, so use the FPS the tracker was started with
+        target_fps = self.tracker.target_fps if self.tracker else DEFAULT_TARGET_FPS
+        self.root.after(max(1, int(1000 / target_fps / 3)), self._update_display) # Dynamic refresh rate
+        if self.tracker: # After rescheduling: an error dialog must not stop the loop
+            self._report_finished_exports(self.tracker)
+
+    def _report_finished_exports(self, tracker):
+        finished = [job for job in tracker.export_jobs if job[2].done()]
+        for job in finished: # Before any dialog, because the update loop keeps running behind it
+            tracker.export_jobs.remove(job)
+        for session_id, output_folder, future in finished:
+            error = future.exception()
+            if error is not None:
+                print(f"Error exporting session {session_id} to '{output_folder}': {error!r}")
+                self.settings_feedback_label.config(text="")
+                messagebox.showerror("匯出錯誤", f"第 {session_id} 次計數的數據無法完整寫入 '{output_folder}': {error}")
+            else:
+                self.settings_feedback_label.config(text=f"第 {session_id} 次計數的數據已匯出至 '{future.result()}'")
 
     def _update_video_display(self, frame, frame_data): # Unchanged
         display_frame = self._draw_visualizations(frame, frame_data)
@@ -1317,11 +1258,9 @@ class PingPongGUI:
                 
         if frame_data.ball_position_in_roi and frame_data.roi_sub_frame is not None and self.tracker:
             cx_roi, cy_roi = frame_data.ball_position_in_roi
-            # Ensure roi_sub_frame is valid for drawing
-            if frame_data.roi_sub_frame.shape[0] > 0 and frame_data.roi_sub_frame.shape[1] > 0 :
-                cv2.circle(frame_data.roi_sub_frame, (cx_roi, cy_roi), 5, BALL_COLOR_BGR, -1)
-                if frame_data.ball_contour_in_roi is not None:
-                    cv2.drawContours(frame_data.roi_sub_frame, [frame_data.ball_contour_in_roi], 0, CONTOUR_COLOR_BGR, 2)
+            if frame_data.ball_contour_in_roi is not None:
+                cv2.drawContours(vis_frame, [frame_data.ball_contour_in_roi], 0, CONTOUR_COLOR_BGR, 2,
+                                 offset=(self.tracker.roi_start_x, self.tracker.roi_top_y))
             
             cx_global_vis = cx_roi + self.tracker.roi_start_x
             cy_global_vis = cy_roi + self.tracker.roi_top_y
@@ -1337,8 +1276,7 @@ class PingPongGUI:
         if frame_data.last_recorded_net_speed_kmh > 0: 
             cv2.putText(vis_frame, f"Last Net: {frame_data.last_recorded_net_speed_kmh:.1f} km/h", (10, 150), cv2.FONT_HERSHEY_SIMPLEX, FONT_SCALE_VIS, NET_SPEED_TEXT_COLOR_BGR, FONT_THICKNESS_VIS)
         
-        # Use max_net_speeds from settings for display consistency
-        max_speeds_to_show = self.settings_vars["max_net_speeds"].get() if self.tracker else MAX_NET_SPEEDS_TO_COLLECT
+        max_speeds_to_show = self.tracker.max_net_speeds_to_collect if self.tracker else MAX_NET_SPEEDS_TO_COLLECT
         cv2.putText(vis_frame, f"Recorded: {len(frame_data.collected_net_speeds)}/{max_speeds_to_show}", (10, 190), cv2.FONT_HERSHEY_SIMPLEX, FONT_SCALE_VIS, NET_SPEED_TEXT_COLOR_BGR, FONT_THICKNESS_VIS)
         
         if frame_data.collected_relative_times: 
@@ -1356,8 +1294,7 @@ class PingPongGUI:
     def _update_data_displays(self, frame_data): # Unchanged
         self.speed_var.set(f"{frame_data.current_ball_speed_kmh:.1f} km/h")
         self.fps_var.set(f"{frame_data.display_fps:.1f} FPS")
-        # Use max_net_speeds from settings for display consistency
-        max_speeds_to_show = self.settings_vars["max_net_speeds"].get() if self.tracker else MAX_NET_SPEEDS_TO_COLLECT
+        max_speeds_to_show = self.tracker.max_net_speeds_to_collect if self.tracker else MAX_NET_SPEEDS_TO_COLLECT
         self.count_var.set(f"{len(frame_data.collected_net_speeds)} / {max_speeds_to_show}")
         self.last_speed_var.set(f"{frame_data.last_recorded_net_speed_kmh:.1f} km/h")
         
@@ -1406,6 +1343,11 @@ class PingPongGUI:
     
     def _start_video(self): # MODIFIED to use settings_vars
         try:
+            settings_error = self._find_settings_error()
+            if settings_error:
+                messagebox.showerror("設定錯誤", settings_error)
+                return
+
             self.current_player_id = self.player_entry.get().strip()
             self.current_test_mode = self.mode_entry.get().strip()
             
@@ -1472,21 +1414,25 @@ class PingPongGUI:
             
     def _stop_video(self): # Mostly unchanged, added export_button disable
         try:
-            if self.tracker:
-                if self.tracker.is_counting_active:
-                    self.tracker.stop_counting() # This will also trigger export if data exists
-                self.tracker.cleanup()
-                self.tracker = None
             self.is_running = False
+            stopped_tracker = self.tracker
+            if stopped_tracker:
+                if stopped_tracker.is_counting_active:
+                    stopped_tracker.stop_counting() # This will also trigger export if data exists
+                stopped_tracker.cleanup() # Waits for running exports
+                self.tracker = None
             self._reset_ui_to_stopped_state()
             
             print("✅ Video stopped.")
-            self.video_label.configure(image=None, text="請選擇影片來源並開始") # Reset video display
+            self.video_label.configure(image="", text="請選擇影片來源並開始") # Reset video display
             self.video_label.image = None
 
             self.crossing_speed_history.clear()
             self.crossing_time_history.clear()
             self._update_crossing_plot() # Redraw empty plot
+
+            if stopped_tracker:
+                self._report_finished_exports(stopped_tracker)
             
         except Exception as e:
             print(f"❌ Error stopping video: {e}")
@@ -1503,10 +1449,22 @@ class PingPongGUI:
         self.status_var.set("已停止")
         self.status_label.config(foreground="red")
 
+    def _find_name_error(self):
+        """玩家ID和測試模式會成為檔名的一部分，不可包含路徑分隔符號"""
+        for label, entry in (("玩家ID", self.player_entry), ("測試模式", self.mode_entry)):
+            if "/" in entry.get() or "\\" in entry.get():
+                return f"{label} 不可包含 / 或 \\。請先停止影片再修改。"
+        return None
+
     def _start_counting(self): # MODIFIED to pass output folder
         try:
             if not self.tracker or not self.is_running:
                 messagebox.showerror("錯誤", "請先啟動影片！")
+                return
+
+            name_error = self._find_name_error()
+            if name_error:
+                messagebox.showerror("輸入錯誤", name_error)
                 return
             
             self.current_player_id = self.player_entry.get().strip() # Update before starting count
@@ -1558,6 +1516,11 @@ class PingPongGUI:
             if not self.tracker or not self.tracker.collected_net_speeds:
                 messagebox.showwarning("警告", "沒有已記錄的數據可以匯出。請先開始計數並記錄數據。")
                 return
+
+            name_error = self._find_name_error()
+            if name_error:
+                messagebox.showerror("輸入錯誤", name_error)
+                return
             
             output_folder = self.settings_vars["output_folder"].get()
             if not os.path.isdir(output_folder):
@@ -1572,7 +1535,7 @@ class PingPongGUI:
             self.tracker.current_test_mode = self.mode_entry.get().strip()
             
             self.tracker._generate_outputs_async(output_folder) # Pass current output folder
-            messagebox.showinfo("成功", f"數據已開始異步匯出至 '{output_folder}'.\n請檢查主控台輸出以確認完成。")
+            self.settings_feedback_label.config(text=f"正在匯出數據至 '{output_folder}'...")
         except Exception as e:
             print(f"❌ Error exporting data: {e}")
             messagebox.showerror("匯出錯誤", f"匯出數據時發生錯誤: {e}")

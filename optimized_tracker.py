@@ -13,19 +13,17 @@ import matplotlib
 matplotlib.use("Agg")  # Non-interactive backend for better performance
 import matplotlib.pyplot as plt
 import os
+import sys
 import csv
 import threading
 import queue
 import concurrent.futures
-from multiprocessing import cpu_count
 import gc
-from numba import jit, njit
-import psutil
+from numba import njit
 
 # —— M2 Pro Specific Optimizations ——
 # M2 Pro has 10 cores (6 performance + 4 efficiency)
 M2_PRO_CORES = 10
-M2_PRO_PERFORMANCE_CORES = 6
 M2_PRO_EFFICIENCY_CORES = 4
 
 # Set process priority for better real-time performance
@@ -102,7 +100,6 @@ VISUALIZATION_DRAW_INTERVAL = 2
 # Threading & Queue Parameters - Optimized for M2 Pro
 FRAME_QUEUE_SIZE = 60  # Increased for better buffering
 EVENT_BUFFER_SIZE_CENTER_CROSS = 200
-PROCESSING_THREAD_COUNT = M2_PRO_PERFORMANCE_CORES  # Use performance cores for processing
 
 # Debug
 DEBUG_MODE_DEFAULT = False
@@ -112,17 +109,6 @@ cv2.setUseOptimized(True)
 
 # Optimize for M2 Pro's 10 cores
 cv2.setNumThreads(M2_PRO_CORES)
-
-# Enable TBB (Threading Building Blocks) if available
-try:
-    cv2.setUseOpenVX(True)
-except (AttributeError, cv2.error):
-    # OpenVX not available or not enabled at compile time
-    pass
-
-# Set optimal memory alignment for M2 Pro
-os.environ['OPENCV_CPU_DISABLE'] = '0'
-os.environ['TBB_NUM_THREADS'] = str(M2_PRO_CORES)
 
 # —— Numba Optimized Functions ——
 @njit(cache=True, fastmath=True)
@@ -191,7 +177,8 @@ class OptimizedFrameReader:
         self.use_video_file = use_video_file
         
         # Use AVFoundation backend for best macOS performance
-        self.cap = cv2.VideoCapture(self.video_source, cv2.CAP_AVFOUNDATION)
+        backend = cv2.CAP_AVFOUNDATION if sys.platform == "darwin" else cv2.CAP_ANY
+        self.cap = cv2.VideoCapture(self.video_source, backend)
         self._configure_capture(frame_width, frame_height)
 
         # Optimized queue size for M2 Pro
@@ -208,9 +195,8 @@ class OptimizedFrameReader:
 
         if not self.use_video_file and (self.actual_fps <= 0 or self.actual_fps > 1000):
              self.actual_fps = self.target_fps
-
-        # Pre-allocate frame buffer to reduce memory allocation overhead
-        self.frame_buffer = np.empty((self.frame_height, self.frame_width, 3), dtype=np.uint8)
+        if self.actual_fps <= 0:
+            raise IOError(f"No valid frame rate for video source: {self.video_source}")
 
     def _configure_capture(self, frame_width, frame_height):
         """Optimized capture configuration for M2 Pro."""
@@ -229,20 +215,18 @@ class OptimizedFrameReader:
 
     def _read_frames(self):
         """Optimized frame reading loop."""
+        frames_read = 0
         while self.running:
             if not self.frame_queue.full():
                 ret, frame = self.cap.read()
                 if not ret:
                     self.running = False
-                    self.frame_queue.put((False, None))
+                    self.frame_queue.put((False, None, None))
                     break
                 
-                # Use copy to avoid memory reference issues
-                frame_copy = frame.copy()
-                self.frame_queue.put((True, frame_copy))
-                
-                # Explicit memory management for M2 Pro
-                del frame
+                frames_read += 1
+                frame_time = frames_read / self.actual_fps if self.use_video_file else time.monotonic()
+                self.frame_queue.put((True, frame, frame_time))
             else:
                 # Adaptive sleep based on target FPS
                 time.sleep(1.0 / (self.target_fps * 3))
@@ -255,7 +239,7 @@ class OptimizedFrameReader:
         try:
             return self.frame_queue.get(timeout=0.5)  # Reduced timeout for better responsiveness
         except queue.Empty:
-            return False, None
+            return False, None, None
 
     def stop(self):
         self.running = False
@@ -305,7 +289,8 @@ class OptimizedPingPongSpeedTracker:
         # Trajectory and speed tracking
         self.trajectory = deque(maxlen=MAX_TRAJECTORY_POINTS)
         self.current_ball_speed_kmh = 0
-        self.last_detection_timestamp = time.time()
+        self.frame_time = 0.0  # Capture time (s) of the frame being processed
+        self.last_detection_timestamp = 0.0
 
         # FMO detection optimization
         self.prev_frames_gray_roi = deque(maxlen=MAX_PREV_FRAMES_FMO)
@@ -314,7 +299,6 @@ class OptimizedPingPongSpeedTracker:
 
         # Frame processing
         self.frame_counter = 0
-        self.last_frame_timestamp_for_fps = time.time()
         self.frame_timestamps_for_fps = deque(maxlen=MAX_FRAME_TIMES_FPS_CALC)
 
         # Center line detection
@@ -345,12 +329,6 @@ class OptimizedPingPongSpeedTracker:
         self.file_writer_executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=M2_PRO_EFFICIENCY_CORES,  # Use efficiency cores for I/O
             thread_name_prefix="FileWriter"
-        )
-        
-        # Processing thread pool for compute-intensive tasks
-        self.processing_executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=PROCESSING_THREAD_COUNT,
-            thread_name_prefix="Processing"
         )
 
         # Enhanced crossing detection state
@@ -433,8 +411,6 @@ class OptimizedPingPongSpeedTracker:
             if elapsed_time > 0:
                 measured_fps = (len(self.frame_timestamps_for_fps) - 1) / elapsed_time
                 self.display_fps = smooth_speed_fast(self.display_fps, measured_fps, FPS_SMOOTHING_FACTOR)
-        
-        self.last_frame_timestamp_for_fps = now
 
     def _preprocess_frame(self, frame):
         """Optimized frame preprocessing."""
@@ -528,11 +504,8 @@ class OptimizedPingPongSpeedTracker:
         cx_global = cx_roi + self.roi_start_x
         cy_global = cy_roi + self.roi_top_y
         
-        current_timestamp = time.monotonic()
-        if self.use_video_file: 
-            current_timestamp = self.frame_counter / self.actual_fps
-        
-        self.last_detection_timestamp = time.monotonic()
+        current_timestamp = self.frame_time
+        self.last_detection_timestamp = current_timestamp
         self.trajectory.append((cx_global, cy_global, current_timestamp))
         
         if self.debug_mode:
@@ -561,7 +534,7 @@ class OptimizedPingPongSpeedTracker:
             cx_global, cy_global = cx_roi + self.roi_start_x, cy_roi + self.roi_top_y
             
             # Use optimized distance calculation
-            distance = calculate_distance_fast(cx_global, last_x_global, cy_global, last_y_global)
+            distance = calculate_distance_fast(cx_global, cy_global, last_x_global, last_y_global)
             
             ball_info['distance_from_last'] = distance if distance <= max_distance_threshold else float('inf')
             
@@ -637,19 +610,6 @@ class OptimizedPingPongSpeedTracker:
             self.last_ball_x_global = ball_x_global
             return
 
-        # Update ball position state
-        center_zone_left = self.center_x_global - self.CENTER_ZONE_WIDTH_PIXELS
-        center_zone_right = self.center_x_global + self.CENTER_ZONE_WIDTH_PIXELS
-        
-        if ball_x_global < center_zone_left:
-            if not self.ball_on_left_of_center and self.debug_mode: 
-                print(f"DEBUG REC: Ball now clearly on left (X={ball_x_global}).")
-            self.ball_on_left_of_center = True
-        elif ball_x_global > center_zone_right:
-            if self.ball_on_left_of_center and self.debug_mode: 
-                print(f"DEBUG REC: Ball returned to right (X={ball_x_global}), resetting left flag.")
-            self.ball_on_left_of_center = False
-
         # Actual crossing detection (Right-to-Left)
         crossed_r_to_l_strictly = False
         if (self.last_ball_x_global is not None and 
@@ -710,6 +670,19 @@ class OptimizedPingPongSpeedTracker:
                                 self.event_buffer_center_cross.append(event)
                             break
         
+        # Update ball position state after the crossing check, which needs the previous state
+        center_zone_left = self.center_x_global - self.CENTER_ZONE_WIDTH_PIXELS
+        center_zone_right = self.center_x_global + self.CENTER_ZONE_WIDTH_PIXELS
+        
+        if ball_x_global < center_zone_left:
+            if not self.ball_on_left_of_center and self.debug_mode: 
+                print(f"DEBUG REC: Ball now clearly on left (X={ball_x_global}).")
+            self.ball_on_left_of_center = True
+        elif ball_x_global > center_zone_right:
+            if self.ball_on_left_of_center and self.debug_mode: 
+                print(f"DEBUG REC: Ball returned to right (X={ball_x_global}), resetting left flag.")
+            self.ball_on_left_of_center = False
+
         self.last_ball_x_global = ball_x_global
 
     def _process_crossing_events(self):
@@ -717,9 +690,7 @@ class OptimizedPingPongSpeedTracker:
         if not self.is_counting_active or self.output_generated_for_session:
             return
 
-        current_processing_time = time.monotonic()
-        if self.use_video_file: 
-            current_processing_time = self.frame_counter / self.actual_fps
+        current_processing_time = self.frame_time
 
         # Convert deque to sorted list for processing
         temp_event_list = sorted(list(self.event_buffer_center_cross), key=lambda e: e.timestamp)
@@ -882,8 +853,16 @@ class OptimizedPingPongSpeedTracker:
         session_id_copy = self.count_session_id
         
         # Submit to efficiency cores for I/O operations
-        self.file_writer_executor.submit(
+        future = self.file_writer_executor.submit(
             self._create_output_files, speeds_copy, times_copy, session_id_copy)
+        future.add_done_callback(lambda done: self._report_write_error(done, session_id_copy))
+
+    def _report_write_error(self, future, session_id):
+        """Print the error of a failed output job."""
+        error = future.exception()
+        if error is not None:
+            print(f"ERROR: Output files for session {session_id} were not saved "
+                  f"(target: '{OUTPUT_DATA_FOLDER}'): {error!r}")
 
     def _create_output_files(self, net_speeds, relative_times, session_id):
         """Optimized output file creation."""
@@ -982,10 +961,9 @@ class OptimizedPingPongSpeedTracker:
         # Draw ball detection
         if frame_data_obj.ball_position_in_roi and frame_data_obj.roi_sub_frame is not None:
             cx_roi, cy_roi = frame_data_obj.ball_position_in_roi
-            cv2.circle(frame_data_obj.roi_sub_frame, (cx_roi, cy_roi), 5, BALL_COLOR_BGR, -1)
-            
             if frame_data_obj.ball_contour_in_roi is not None:
-                cv2.drawContours(frame_data_obj.roi_sub_frame, [frame_data_obj.ball_contour_in_roi], 0, CONTOUR_COLOR_BGR, 2)
+                cv2.drawContours(vis_frame, [frame_data_obj.ball_contour_in_roi], 0, CONTOUR_COLOR_BGR, 2,
+                                 offset=(self.roi_start_x, self.roi_top_y))
             
             cx_global_vis = cx_roi + self.roi_start_x
             cy_global_vis = cy_roi + self.roi_top_y
@@ -1025,13 +1003,14 @@ class OptimizedPingPongSpeedTracker:
 
     def _check_timeout_and_reset(self):
         """Optimized timeout checking and reset."""
-        if time.monotonic() - self.last_detection_timestamp > self.detection_timeout_s:
+        if self.frame_time - self.last_detection_timestamp > self.detection_timeout_s:
             self.trajectory.clear()
             self.current_ball_speed_kmh = 0
 
-    def process_single_frame(self, frame):
+    def process_single_frame(self, frame, frame_time):
         """Optimized single frame processing."""
         self.frame_counter += 1
+        self.frame_time = frame_time
         self._update_display_fps()
             
         roi_sub_frame, gray_roi_for_fmo = self._preprocess_frame(frame)
@@ -1088,7 +1067,7 @@ class OptimizedPingPongSpeedTracker:
         print(f"Net crossing direction: {self.net_crossing_direction} (Focus on Right-to-Left)")
         print(f"Target speeds to collect: {self.max_net_speeds_to_collect}")
         print(f"Effective Crossing Cooldown: {self.EFFECTIVE_CROSSING_COOLDOWN_S}s")
-        print(f"M2 Pro Optimization: {M2_PRO_CORES} cores, {PROCESSING_THREAD_COUNT} processing threads")
+        print(f"M2 Pro Optimization: {M2_PRO_CORES} cores")
         
         if self.debug_mode: 
             print("Debug mode ENABLED.")
@@ -1107,8 +1086,23 @@ class OptimizedPingPongSpeedTracker:
             while self.running:
                 frame_start_time = time.perf_counter()
                 
-                ret, frame = self.reader.read()
-                if not ret or frame is None:
+                ret, frame, frame_time = self.reader.read()
+                if ret:
+                    frame_data_obj = self.process_single_frame(frame, frame_time)
+                    display_frame = self._draw_visualizations(frame_data_obj.frame, frame_data_obj)
+                    cv2.imshow(window_name, display_frame)
+                    
+                    # Performance monitoring
+                    frame_end_time = time.perf_counter()
+                    frame_times.append(frame_end_time - frame_start_time)
+                    
+                    # Periodic performance report
+                    if self.debug_mode and time.time() - last_perf_report > 5.0:
+                        avg_frame_time = sum(frame_times) / len(frame_times)
+                        print(f"Performance: Avg frame time: {avg_frame_time*1000:.2f}ms, "
+                              f"Theoretical max FPS: {1/avg_frame_time:.1f}")
+                        last_perf_report = time.time()
+                elif not (self.reader.running and self.reader.thread.is_alive()):  # Otherwise only a stall: keep waiting
                     if self.use_video_file: 
                         print("Video ended or frame read error.")
                     else: 
@@ -1120,21 +1114,6 @@ class OptimizedPingPongSpeedTracker:
                         self._generate_outputs_async()
                         self.output_generated_for_session = True
                     break
-                
-                frame_data_obj = self.process_single_frame(frame)
-                display_frame = self._draw_visualizations(frame_data_obj.frame, frame_data_obj)
-                cv2.imshow(window_name, display_frame)
-                
-                # Performance monitoring
-                frame_end_time = time.perf_counter()
-                frame_times.append(frame_end_time - frame_start_time)
-                
-                # Periodic performance report
-                if self.debug_mode and time.time() - last_perf_report > 5.0:
-                    avg_frame_time = sum(frame_times) / len(frame_times) if frame_times else 0
-                    print(f"Performance: Avg frame time: {avg_frame_time*1000:.2f}ms, "
-                          f"Theoretical max FPS: {1/avg_frame_time:.1f}")
-                    last_perf_report = time.time()
                 
                 # Handle keyboard input
                 key = cv2.waitKey(1) & 0xFF
@@ -1166,9 +1145,6 @@ class OptimizedPingPongSpeedTracker:
             
             self.reader.stop()
             print("Frame reader stopped.")
-            
-            self.processing_executor.shutdown(wait=True)
-            print("Processing threads stopped.")
             
             self.file_writer_executor.shutdown(wait=True)
             print("File writer stopped.")
@@ -1213,7 +1189,6 @@ def main():
 
     print(f"M2 Pro Optimization Status:")
     print(f"  - CPU Cores: {M2_PRO_CORES} (6 Performance + 4 Efficiency)")
-    print(f"  - Processing Threads: {PROCESSING_THREAD_COUNT}")
     print(f"  - OpenCV Optimization: Enabled")
     print(f"  - Numba JIT Compilation: Enabled")
     print(f"  - Memory Optimization: Enabled")
