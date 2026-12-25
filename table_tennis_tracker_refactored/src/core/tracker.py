@@ -41,6 +41,7 @@ class TableTennisTracker:
         # 狀態管理
         self.running = False
         self.frame_counter = 0
+        self.frame_time = 0.0  # 當前幀的時間戳
         self.is_counting_active = False
         self.count_session_id = 0
         self.output_generated_for_session = False
@@ -109,7 +110,7 @@ class TableTennisTracker:
         
         # 穿越偵測器
         self.crossing_detector = CrossingDetector(
-            self.config.tracking, self.frame_width, self.frame_height,
+            self.config.tracking, self.frame_width,
             self.display_fps, self.event_manager
         )
     
@@ -124,7 +125,7 @@ class TableTennisTracker:
             self.roi_start_x, self.roi_end_x, self.roi_top_y, self.roi_bottom_y
         )
     
-    def process_frame(self, frame) -> FrameData:
+    def process_frame(self, frame, frame_time: float) -> FrameData:
         """處理單幀影像 - 使用改進的軌跡管理和預測機制
         
         這是系統的核心處理函數，每一幀影像都會經過以下處理流程：
@@ -139,10 +140,11 @@ class TableTennisTracker:
         
         Args:
             frame (np.ndarray): 輸入的BGR影像幀
+            frame_time (float): 幀時間戳（秒），由FrameReader提供
             
         Returns:
             FrameData: 包含處理結果的完整幀數據對象，包括：
-                - 原始影像和ROI子影像
+                - 原始影像
                 - 球體位置和輪廓信息
                 - 當前速度和軌跡點
                 - 計數狀態和統計信息
@@ -157,10 +159,7 @@ class TableTennisTracker:
         self.frame_counter += 1
         self._update_fps()
         
-        # 獲取當前時間戳
-        current_timestamp = time.monotonic()
-        if self.use_video_file:
-            current_timestamp = self.frame_counter / self.actual_fps
+        self.frame_time = frame_time
         
         # 提取ROI並進行FMO偵測
         roi_frame = frame[self.roi_top_y:self.roi_bottom_y, self.roi_start_x:self.roi_end_x]
@@ -173,7 +172,7 @@ class TableTennisTracker:
         
         if motion_mask is not None:
             ball_event = self.ball_detector.detect_from_motion_mask(
-                motion_mask, current_timestamp, self.use_video_file
+                motion_mask, frame_time
             )
             
             if ball_event:
@@ -196,7 +195,7 @@ class TableTennisTracker:
                 
         else:
             # 沒有檢測到球體，嘗試預測
-            predicted_point = self.trajectory_manager.handle_missing_detection(current_timestamp)
+            predicted_point = self.trajectory_manager.handle_missing_detection(frame_time)
             if predicted_point and self.config.debug_mode:
                 print(f"Frame {self.frame_counter}: Using predicted position ({predicted_point.x:.1f}, {predicted_point.y:.1f})")
         
@@ -209,23 +208,20 @@ class TableTennisTracker:
             # 使用實際檢測或預測位置
             if ball_event:
                 detection_x = ball_event.position.x_global
-                detection_y = ball_event.position.y_global
                 detection_time = ball_event.position.timestamp
             elif predicted_point:
                 detection_x = predicted_point.x
-                detection_y = predicted_point.y  
                 detection_time = predicted_point.timestamp
             else:
-                detection_x = detection_y = detection_time = None
+                detection_x = detection_time = None
             
             if detection_x is not None:
                 self.crossing_detector.detect_crossing(
-                    detection_x, detection_y, detection_time, 
-                    trajectory_points, current_speed
+                    detection_x, detection_time, trajectory_points, current_speed
                 )
         
         # 檢查軌跡超時並重置
-        time_since_detection = current_timestamp - self.trajectory_manager.last_detection_time
+        time_since_detection = frame_time - self.trajectory_manager.last_detection_time
         if time_since_detection > self.config.detection.timeout_s:
             if self.trajectory_manager.trajectory_active:
                 if self.config.debug_mode:
@@ -239,7 +235,6 @@ class TableTennisTracker:
         # 準備幀數據
         frame_data = FrameData(
             frame=frame,
-            roi_sub_frame=roi_frame,
             ball_position_in_roi=(ball_event.position.x_roi, ball_event.position.y_roi) if ball_event else None,
             ball_contour_in_roi=ball_event.contour if ball_event else None,
             current_ball_speed_kmh=current_speed,
@@ -252,7 +247,9 @@ class TableTennisTracker:
         )
         
         # 添加軌跡點 - 使用軌跡管理器的數據
-        trajectory_points = self.trajectory_manager.get_trajectory_points(smoothed=True, max_age_s=2.0)
+        trajectory_points = self.trajectory_manager.get_trajectory_points(
+            frame_time, smoothed=True, max_age_s=2.0
+        )
         if trajectory_points:
             frame_data.trajectory_points_global = [(int(p.x), int(p.y)) for p in trajectory_points]
         
@@ -285,13 +282,9 @@ class TableTennisTracker:
         if self.output_generated_for_session:
             return
             
-        current_time = time.monotonic()
-        if self.use_video_file:
-            current_time = self.frame_counter / self.actual_fps
-        
         # 處理事件
         committed_event = self.event_manager.process_events(
-            current_time, self.config.tracking.crossing_cooldown_s
+            self.frame_time, self.config.tracking.crossing_cooldown_s
         )
         
         if committed_event and len(self.collected_net_speeds) < self.config.tracking.max_net_speeds_to_collect:
@@ -317,7 +310,7 @@ class TableTennisTracker:
                       f"Speed {committed_event.speed_kmh:.1f} at Rel.T {relative_time:.2f}s ---")
         
         # 清理舊事件
-        self.event_manager.cleanup_old_events(current_time)
+        self.event_manager.cleanup_old_events(self.frame_time)
         
         # 檢查是否收集完成
         if (len(self.collected_net_speeds) >= self.config.tracking.max_net_speeds_to_collect and 
@@ -403,6 +396,14 @@ class TableTennisTracker:
             self.count_session_id, self.use_video_file, self.video_file_path
         )
     
+    def _flush_pending_output(self, reason: str) -> None:
+        """程式結束前輸出尚未寫入的速度數據"""
+        if (self.is_counting_active and self.collected_net_speeds and 
+            not self.output_generated_for_session):
+            print(f"{reason} with pending data. Generating output.")
+            self._generate_output()
+            self.output_generated_for_session = True
+    
     def run(self) -> None:
         """運行追蹤器"""
         print("=== Table Tennis Speed Tracker (Refactored) ===")
@@ -422,39 +423,30 @@ class TableTennisTracker:
         
         try:
             while self.running:
-                ret, frame = self.frame_reader.read()
-                if not ret or frame is None:
+                ret, frame, frame_time = self.frame_reader.read()
+                if ret:
+                    # 處理幀
+                    frame_data = self.process_frame(frame, frame_time)
+                    
+                    # 渲染顯示
+                    display_frame = self.renderer.render_frame(
+                        frame_data, self.config.tracking.max_net_speeds_to_collect, 
+                        self.config.debug_mode
+                    )
+                    cv2.imshow(window_name, display_frame)
+                elif not self.frame_reader.running:
                     if self.use_video_file:
                         print("Video ended or frame read error.")
                     else:
                         print("Camera error or stream ended.")
-                    
-                    if (self.is_counting_active and self.collected_net_speeds and 
-                        not self.output_generated_for_session):
-                        print("End of stream with pending data. Generating output.")
-                        self._generate_output()
-                        self.output_generated_for_session = True
+                    self._flush_pending_output("End of stream")
                     break
-                
-                # 處理幀
-                frame_data = self.process_frame(frame)
-                
-                # 渲染顯示
-                display_frame = self.renderer.render_frame(
-                    frame_data, self.config.tracking.max_net_speeds_to_collect, 
-                    self.config.debug_mode
-                )
-                cv2.imshow(window_name, display_frame)
                 
                 # 處理按鍵
                 key = cv2.waitKey(1) & 0xFF
                 if key == ord('q') or key == 27:  # ESC
                     self.running = False
-                    if (self.is_counting_active and self.collected_net_speeds and 
-                        not self.output_generated_for_session):
-                        print("Quitting with pending data. Generating output.")
-                        self._generate_output()
-                        self.output_generated_for_session = True
+                    self._flush_pending_output("Quitting")
                     break
                 elif key == ord(' '):
                     self.toggle_counting()
@@ -464,11 +456,7 @@ class TableTennisTracker:
                     
         except KeyboardInterrupt:
             print("Process interrupted by user (Ctrl+C).")
-            if (self.is_counting_active and self.collected_net_speeds and 
-                not self.output_generated_for_session):
-                print("Interrupted with pending data. Generating output.")
-                self._generate_output()
-                self.output_generated_for_session = True
+            self._flush_pending_output("Interrupted")
         finally:
             self.running = False
             print("Shutting down...")

@@ -1,6 +1,6 @@
 """
 改進的速度計算器
-提供更準確的實時速度計算，包含多點平均、異常值過濾和透視校正
+提供更準確的實時速度計算，包含多點平均、有效範圍檢查和透視校正
 針對桌球高速運動優化
 """
 
@@ -17,7 +17,7 @@ class SpeedCalculator:
     
     主要改進:
     - 多點速度計算和平滑濾波
-    - 異常值檢測和過濾
+    - 有效速度範圍檢查
     - 自適應濾波參數
     - 透視校正的精確距離計算
     - 速度置信度評估
@@ -33,13 +33,11 @@ class SpeedCalculator:
         
         # 速度歷史，用於平滑濾波和統計分析
         self.speed_history = deque(maxlen=20)  # 存儲更多歷史點
-        self.instantaneous_speeds = deque(maxlen=10)  # 瞬時速度
         
         # 多點速度計算的窗口大小
         self.velocity_window_sizes = [2, 3, 4, 5]  # 不同窗口大小
         
-        # 異常值檢測參數
-        self.outlier_threshold_factor = 2.5  # 標準差倍數
+        # 有效速度範圍
         self.min_valid_speed = 0.5  # km/h - 最小有效速度
         self.max_valid_speed = 200.0  # km/h - 最大有效速度
         
@@ -54,10 +52,6 @@ class SpeedCalculator:
             'outliers_filtered': 0,
             'average_confidence': 0.0
         }
-        
-        # 透視校正缓存，提高性能
-        self.perspective_cache = {}
-        self.cache_max_size = 100
     
     def calculate_speed(self, trajectory: List[Tuple[int, int, float]]) -> float:
         """計算當前速度 - 改進版本使用多種方法
@@ -85,7 +79,7 @@ class SpeedCalculator:
         # 選擇最佳速度估計
         best_speed, confidence = self._select_best_speed_estimate(speed_estimates)
         
-        # 異常值檢測和過濾
+        # 有效範圍檢查
         if self._is_speed_outlier(best_speed):
             self.calculation_stats['outliers_filtered'] += 1
             self._decay_current_speed()
@@ -149,7 +143,7 @@ class SpeedCalculator:
             p2_x, p2_y, t2 = points[i]
             
             # 計算考慮透視校正的實際距離
-            real_distance_cm = self._calculate_real_distance_cm_cached(
+            real_distance_cm = self._calculate_real_distance_cm(
                 p1_x, p1_y, p2_x, p2_y
             )
             
@@ -173,27 +167,6 @@ class SpeedCalculator:
         )
         
         return avg_speed_kmh, confidence
-    
-    def _calculate_real_distance_cm_cached(self, x1_global: int, y1_global: int, 
-                                          x2_global: int, y2_global: int) -> float:
-        """帶緩存的實際距離計算，提高性能"""
-        # 創建缓存鍵
-        cache_key = (x1_global // 10, y1_global // 10, x2_global // 10, y2_global // 10)
-        
-        if cache_key in self.perspective_cache:
-            return self.perspective_cache[cache_key]
-        
-        # 計算實際距離
-        distance = self._calculate_real_distance_cm(x1_global, y1_global, x2_global, y2_global)
-        
-        # 更新緩存
-        if len(self.perspective_cache) >= self.cache_max_size:
-            # 移除最老的緩存項
-            oldest_key = next(iter(self.perspective_cache))
-            del self.perspective_cache[oldest_key]
-        
-        self.perspective_cache[cache_key] = distance
-        return distance
     
     def _calculate_real_distance_cm(self, x1_global: int, y1_global: int, 
                                    x2_global: int, y2_global: int) -> float:
@@ -307,26 +280,8 @@ class SpeedCalculator:
         return weighted_speed, avg_confidence
     
     def _is_speed_outlier(self, speed: float) -> bool:
-        """檢測速度是否為異常值"""
-        # 基本範圍檢查
-        if speed < self.min_valid_speed or speed > self.max_valid_speed:
-            return True
-        
-        # 如果沒有歷史數據，不認為是異常值
-        if len(self.speed_history) < 3:
-            return False
-        
-        # 統計學異常值檢測
-        recent_speeds = list(self.speed_history)[-10:]
-        speed_mean = np.mean(recent_speeds)
-        speed_std = np.std(recent_speeds)
-        
-        # Z-score 檢測
-        if speed_std > 0:
-            z_score = abs(speed - speed_mean) / speed_std
-            return z_score > self.outlier_threshold_factor
-        
-        return False
+        """檢測速度是否超出有效範圍"""
+        return speed < self.min_valid_speed or speed > self.max_valid_speed
     
     def _update_adaptive_smoothing(self):
         """根據速度變化更新自適應濾波參數"""
@@ -369,12 +324,8 @@ class SpeedCalculator:
     
     def _decay_current_speed(self):
         """當無法計算新速度時衰減當前速度"""
-        self.current_speed_kmh *= (1 - self.adaptive_smoothing_factor * 2)
+        self.current_speed_kmh *= 1 - self.adaptive_smoothing_factor
         self.current_speed_confidence *= 0.9
-    
-    def get_current_speed(self) -> float:
-        """獲取當前速度"""
-        return self.current_speed_kmh
     
     def get_speed_confidence(self) -> float:
         """獲取當前速度的可信度"""
@@ -405,7 +356,6 @@ class SpeedCalculator:
         self.current_speed_kmh = 0.0
         self.current_speed_confidence = 0.0
         self.speed_history.clear()
-        self.instantaneous_speeds.clear()
         self.adaptive_smoothing_factor = self.base_smoothing_factor
         
         # 重置統計
@@ -415,6 +365,3 @@ class SpeedCalculator:
             'outliers_filtered': 0,
             'average_confidence': 0.0
         }
-        
-        # 清除緩存
-        self.perspective_cache.clear()

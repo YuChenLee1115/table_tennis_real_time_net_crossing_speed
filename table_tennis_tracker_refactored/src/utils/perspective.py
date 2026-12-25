@@ -28,8 +28,7 @@ class PerspectiveCorrector:
         lookup_table = {}
         
         for y_in_roi_rounded in range(0, self.roi_height + 1, 10):
-            y_global = y_in_roi_rounded + (0 if self.roi_bottom_y == 0 else 0)  # roi_top_y 通常為 0
-            ratio = self._calculate_pixel_to_cm_ratio(y_global)
+            ratio = self._calculate_pixel_to_cm_ratio(y_in_roi_rounded)  # roi_top_y 為 0
             lookup_table[y_in_roi_rounded] = ratio
             
         return lookup_table
@@ -72,11 +71,3 @@ class PerspectiveCorrector:
         else:
             # 如果不在查找表中，即時計算
             return self._calculate_pixel_to_cm_ratio(y_global)
-    
-    def correct_distance(self, pixel_distance: float, y1_global: int, y2_global: int) -> float:
-        """校正像素距離為實際距離"""
-        ratio1 = self.get_pixel_to_cm_ratio(y1_global)
-        ratio2 = self.get_pixel_to_cm_ratio(y2_global)
-        avg_ratio = (ratio1 + ratio2) / 2.0
-        
-        return pixel_distance * avg_ratio

@@ -5,7 +5,7 @@
 
 import cv2
 import numpy as np
-from typing import List, Tuple, Optional
+from typing import List, Tuple
 from ..core.config import VisualizationConfig
 from ..core.events import FrameData
 
@@ -85,24 +85,18 @@ class Renderer:
     
     def _draw_ball(self, frame: np.ndarray, frame_data: FrameData) -> None:
         """繪製球體"""
-        if frame_data.ball_position_in_roi and frame_data.roi_sub_frame is not None:
+        if frame_data.ball_position_in_roi:
             cx_roi, cy_roi = frame_data.ball_position_in_roi
-            
-            # 在ROI子幀上繪製
-            cv2.circle(frame_data.roi_sub_frame, (cx_roi, cy_roi), 5, 
-                      self.config.ball_color_bgr, -1)
-            
-            # 繪製輪廓
-            if frame_data.ball_contour_in_roi is not None:
-                cv2.drawContours(frame_data.roi_sub_frame, 
-                               [frame_data.ball_contour_in_roi], 0, 
-                               self.config.contour_color_bgr, 2)
-            
-            # 在全幀上繪製
             cx_global = cx_roi + self.roi_start_x
             cy_global = cy_roi + self.roi_top_y
             cv2.circle(frame, (cx_global, cy_global), 8, 
                       self.config.ball_color_bgr, -1)
+            
+            # 輪廓為ROI座標，以offset轉換到全幀
+            if frame_data.ball_contour_in_roi is not None:
+                cv2.drawContours(frame, [frame_data.ball_contour_in_roi], 0, 
+                               self.config.contour_color_bgr, 2, 
+                               offset=(self.roi_start_x, self.roi_top_y))
     
     def _draw_text_info(self, frame: np.ndarray, frame_data: FrameData, 
                        max_net_speeds: int, debug_mode: bool) -> None:

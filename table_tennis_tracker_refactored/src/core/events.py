@@ -6,7 +6,6 @@
 from dataclasses import dataclass
 from typing import List, Optional
 from collections import deque
-import time
 
 
 @dataclass
@@ -42,7 +41,6 @@ class CrossingEvent:
 class FrameData:
     """單幀數據包"""
     frame: Optional[object] = None
-    roi_sub_frame: Optional[object] = None
     ball_position_in_roi: Optional[tuple] = None
     ball_contour_in_roi: Optional[object] = None
     current_ball_speed_kmh: float = 0.0

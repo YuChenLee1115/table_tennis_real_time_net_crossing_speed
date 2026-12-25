@@ -11,11 +11,10 @@ from ..core.events import CrossingEvent, EventManager
 class CrossingDetector:
     """中線穿越偵測器"""
     
-    def __init__(self, config: TrackingConfig, frame_width: int, frame_height: int, 
+    def __init__(self, config: TrackingConfig, frame_width: int, 
                  display_fps: float, event_manager: EventManager):
         self.config = config
         self.frame_width = frame_width
-        self.frame_height = frame_height
         self.display_fps = display_fps
         self.event_manager = event_manager
         
@@ -26,8 +25,8 @@ class CrossingDetector:
         self.ball_on_left_of_center = False
         self.last_ball_x_global: Optional[int] = None
         
-    def detect_crossing(self, ball_x_global: int, ball_y_global: int, 
-                       current_timestamp: float, trajectory: List[Tuple[int, int, float]], 
+    def detect_crossing(self, ball_x_global: int, current_timestamp: float, 
+                       trajectory: List[Tuple[int, int, float]], 
                        current_speed_kmh: float) -> None:
         """偵測中線穿越"""
         if self.config.net_crossing_direction not in ['right_to_left', 'both']:

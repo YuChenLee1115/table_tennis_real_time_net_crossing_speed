@@ -11,10 +11,10 @@ table_tennis_tracker_refactored/
 │   ├── visualization/     # 視覺化與顯示
 │   ├── io/               # 輸入輸出處理
 │   └── utils/            # 工具函數
-├── tests/                 # 測試文件
-├── data/                  # 測試數據
+├── tests/                 # 測試文件（pytest）
 ├── config/               # 配置文件
 ├── main.py              # 主入口點
+├── test_improvements.py # 獨立診斷腳本
 └── requirements.txt     # 依賴包列表
 ```
 
@@ -30,21 +30,20 @@ table_tennis_tracker_refactored/
 - `fmo_detector.py`: 快速移動物體偵測
 
 ### tracking/ - 追蹤模組
-- `trajectory.py`: 軌跡管理
+- `trajectory_manager.py`: 軌跡管理
 - `speed_calculator.py`: 速度計算
 - `crossing_detector.py`: 中線穿越偵測
 
 ### visualization/ - 視覺化模組
 - `renderer.py`: 視覺化渲染器
-- `ui.py`: 用戶界面
 
 ### io/ - 輸入輸出模組
 - `frame_reader.py`: 影像讀取器
 - `data_exporter.py`: 數據輸出器
 
 ### utils/ - 工具模組
-- `geometry.py`: 幾何計算
 - `perspective.py`: 透視校正
+- `performance_optimizer.py`: OpenCV最佳化設定與平行模糊
 
 ## 使用方式
 
@@ -66,4 +65,13 @@ python main.py --fps 60 --width 1280 --height 720
 
 ```bash
 pip install -r requirements.txt
+```
+
+## 執行測試
+
+測試使用合成影像，不需要攝像頭或顯示器。`pytest` 不在 `requirements.txt` 中，需另外安裝。
+
+```bash
+pip install pytest
+python -m pytest tests
 ```

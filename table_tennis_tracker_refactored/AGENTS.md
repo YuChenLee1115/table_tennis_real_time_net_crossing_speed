@@ -8,8 +8,8 @@ This Python application reads webcam or video frames, detects and tracks a table
 
 ### Implemented Capabilities
 
-- **Ball Detection**: Frame differencing, background subtraction, contour scoring, and a Kalman filter
-- **Speed Calculation**: Perspective correction, windowed estimates, and outlier filtering
+- **Ball Detection**: Three-frame differencing and contour scoring
+- **Speed Calculation**: Perspective correction, windowed estimates, and a valid-range check
 - **Trajectory Management**: Prediction, interpolation, and continuity tracking
 - **Concurrency**: A background frame-reader thread and a worker pool used by selected image operations
 
@@ -34,7 +34,7 @@ Dataclass-based configuration with JSON loading:
 
 ### Detection Pipeline
 Two-stage ball detection:
-1. **FMODetector** (src/detection/fmo_detector.py): Creates motion masks using background subtraction and morphological operations
+1. **FMODetector** (src/detection/fmo_detector.py): Creates motion masks from the intersection of the last two frame differences, followed by morphological operations
 2. **BallDetector** (src/detection/ball_detector.py): Extracts ball candidates from motion masks, scores them based on area/circularity/trajectory consistency
 
 ### Tracking & Speed Calculation
@@ -46,7 +46,7 @@ Two-stage ball detection:
 Dataclass-based event handling with structured data:
 - `BallPosition`: Position data with timestamps
 - `BallDetectionEvent`: Ball detection with metadata
-- `NetCrossingEvent`: Net crossing events with speed data
+- `CrossingEvent`: Net crossing events with speed data
 - `EventManager`: Circular buffer for event history
 
 ### Data Export (src/io/data_exporter.py)
@@ -86,7 +86,13 @@ python main.py --fps 60 --width 1280 --height 720 --count 20 --timeout 0.2
 python test_improvements.py
 ```
 
-The checked-in `tests/` directory is currently empty, so there is no runnable automated test suite there. Do not claim pytest coverage until test files are added.
+### Automated Tests
+
+`tests/` holds a pytest suite that feeds synthetic frames through the pipeline. It needs no camera, display, or recorded clip. `pytest` is not listed in `requirements.txt`; install it separately and run the suite from this directory:
+
+```bash
+python -m pytest tests
+```
 
 ### Code Quality (if tools are installed)
 ```bash
@@ -105,8 +111,8 @@ The system uses configurable ROI ratios to focus detection on the table area:
 - `roi_bottom_ratio`: Vertical boundary (default: 85% of frame height)
 
 ### Speed Calculation Process
-1. Ball positions are tracked in ROI coordinates
-2. PerspectiveCorrector transforms positions to real-world coordinates using table dimensions
+1. Ball positions are tracked in global frame coordinates and carry the time of their frame: the capture time for a camera, the position in the file for a video
+2. PerspectiveCorrector gives the centimetres per pixel for a row of the frame, from the configured near and far widths
 3. SpeedCalculator computes velocities between consecutive positions
 4. Net crossing events trigger speed recording when balls cross the center zone
 
@@ -126,10 +132,10 @@ The tracker maintains session state:
 
 Successful runs can generate output in two modes; these paths are runtime output, not required source files:
 - **Real-time mode**: Creates timestamped directories in `real_time_output/`
-- **Video file mode**: Saves output alongside the source video file
+- **Video file mode**: Saves output alongside the source video file, with the prefix `<video name>_session<id>_<timestamp>`
 
 Output includes:
-- `*_chart.png`: Speed distribution histogram
+- `*_chart.png`: Line chart of speed over relative time
 - `*_data.csv`: Speed data in CSV format
 - `*_data.txt`: Human-readable speed statistics
 
@@ -138,30 +144,28 @@ Output includes:
 ### Performance Optimizations
 - **OpenCV settings**: `PerformanceOptimizer` calls `cv2.setUseOptimized(True)` and attempts to set the OpenCV thread count with `cv2.setNumThreads(...)`.
 - **Worker pool**: `PerformanceOptimizer` creates a `ThreadPoolExecutor` and uses it for selected chunked image operations.
-- **Frame reader**: `FrameReader` reads frames on a background daemon thread and requests the AVFoundation capture API.
-- **Memory and arrays**: The helper preallocates selected NumPy buffers and provides vectorized distance calculation.
+- **Frame reader**: `FrameReader` reads frames on a background daemon thread and records the time of each frame. It requests the AVFoundation capture API on macOS and lets OpenCV choose elsewhere.
 - **Hardware boundary**: The source does not actively select a hardware acceleration backend. Do not infer hardware execution from platform-detection flags or comments.
 
 ### Detection Pipeline
-- **Multi-Frame Analysis**: Uses multiple frame differences and background subtraction for motion detection
+- **Multi-Frame Analysis**: Intersects the two differences of the last three frames, so only the ball position in the middle frame remains
 - **Adaptive Thresholding**: Dynamically adjusts detection sensitivity based on lighting conditions
-- **Kalman Filtering**: Predictive filtering for ball position and velocity estimation
 - **Multi-Criteria Scoring**: Ball candidates evaluated on area, circularity, solidity, trajectory consistency
 - **Quality Assessment**: Real-time detection quality scoring based on multiple factors
 
 ### Trajectory Management
-- **Trajectory Prediction**: Short-term trajectory prediction to handle temporary detection loss
-- **Outlier Detection**: Statistical outlier filtering for trajectory points and speed calculations
+- **Trajectory Prediction**: Short-term trajectory prediction to handle temporary detection loss; an empty motion mask never yields a detection
+- **Outlier Detection**: Statistical outlier filtering of trajectory points by speed
 - **Interpolation**: Interpolation for missing trajectory segments
-- **Smoothing**: Multiple smoothing techniques including moving averages and trajectory fitting
-- **Continuity Management**: Automatic trajectory recovery after interruptions
+- **Smoothing**: A weighted moving average, used only to draw the trajectory; speed and prediction use the measured points
+- **Continuity Management**: Automatic trajectory recovery after interruptions, and a reset once the detection timeout has passed
 
 ### Speed Calculation
 - **Multi-Window Analysis**: Speed calculation using multiple trajectory window sizes
 - **Perspective Integration**: Perspective correction using segmented path integration
 - **Confidence Scoring**: Speed estimates include confidence ratings based on multiple factors
 - **Adaptive Filtering**: Dynamic smoothing factors based on speed variability
-- **Outlier Filtering**: Statistical outlier detection and filtering for speed values
+- **Range Check**: Speeds outside 0.5 to 200 km/h are discarded
 
 ### Debugging and Monitoring
 - **Runtime Statistics**: Performance metrics exposed by components

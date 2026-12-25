@@ -28,10 +28,21 @@ class DataExporter:
         speeds_copy = list(speeds)
         times_copy = list(times)
         
-        self.executor.submit(
+        future = self.executor.submit(
             self._export_files, speeds_copy, times_copy, session_id, 
             use_video_file, video_file_path
         )
+        target = video_file_path or self.config.output_data_folder
+        future.add_done_callback(
+            lambda done: self._report_export_error(done, session_id, target)
+        )
+    
+    def _report_export_error(self, future: concurrent.futures.Future, 
+                            session_id: int, target: Optional[str]) -> None:
+        """回報後台輸出的錯誤"""
+        error = future.exception()
+        if error:
+            print(f"Export failed for session {session_id} ({target}): {error!r}")
     
     def _export_files(self, speeds: List[float], times: List[float], 
                      session_id: int, use_video_file: bool = False, 
@@ -42,7 +53,7 @@ class DataExporter:
             return
             
         output_dir, base_filename = self._determine_output_path(
-            use_video_file, video_file_path
+            use_video_file, video_file_path, session_id
         )
         
         # 計算統計數據
@@ -66,29 +77,20 @@ class DataExporter:
         print(f"Export completed for session {session_id}.")
     
     def _determine_output_path(self, use_video_file: bool, 
-                              video_file_path: Optional[str]) -> tuple:
+                              video_file_path: Optional[str], session_id: int) -> tuple:
         """確定輸出路徑和文件名"""
-        if use_video_file and video_file_path:
-            try:
-                # 使用影片所在目錄
-                output_dir = os.path.dirname(video_file_path)
-                video_name = os.path.splitext(os.path.basename(video_file_path))[0]
-                
-                # 解析檔名格式
-                parts = video_name.split('_')
-                if len(parts) >= 2:
-                    base_filename = f"{parts[0]}_{parts[1]}"
-                else:
-                    base_filename = video_name
-                    
-                print(f"Video mode: Using prefix '{base_filename}' in '{output_dir}'")
-                return output_dir, base_filename
-                
-            except Exception as e:
-                print(f"Error parsing video path: {e}. Using timestamp mode.")
-        
-        # 即時模式或回退模式
         timestamp_str = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        
+        if use_video_file and video_file_path:
+            # 使用影片所在目錄
+            output_dir = os.path.dirname(video_file_path)
+            video_name = os.path.splitext(os.path.basename(video_file_path))[0]
+            base_filename = f"{video_name}_session{session_id}_{timestamp_str}"
+            
+            print(f"Video mode: Using prefix '{base_filename}' in '{output_dir}'")
+            return output_dir, base_filename
+        
+        # 即時模式
         output_dir = f"{self.config.output_data_folder}/{timestamp_str}"
         os.makedirs(output_dir, exist_ok=True)
         base_filename = f"speed_data_{timestamp_str}"

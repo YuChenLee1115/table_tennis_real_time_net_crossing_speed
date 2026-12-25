@@ -1,13 +1,13 @@
 """
 快速移動物體(FMO)偵測器
-使用多幀差分和自適應背景建模檢測快速移動的物體
+使用連續三幀的差分交集檢測快速移動的物體
 針對桌球等高速小目標進行優化
 """
 
 import cv2
 import numpy as np
 from collections import deque
-from typing import Optional, Tuple, List
+from typing import Optional
 from ..core.config import DetectionConfig
 from ..utils.performance_optimizer import get_performance_optimizer
 
@@ -16,10 +16,9 @@ class FMODetector:
     """快速移動物體偵測器 - 專門針對桌球等高速小目標優化
     
     主要特點:
-    - 多幀差分提高檢測穩定性
+    - 連續兩個幀差取交集，只保留中間幀的球體位置
     - 自適應閾值處理不同光照條件
     - 形態學操作去除雜訊並增強小目標
-    - 支援M2 Pro MacBook的GPU加速
     """
     
     def __init__(self, config: DetectionConfig):
@@ -30,11 +29,6 @@ class FMODetector:
         
         # 存儲預處理後的灰階幀，用於多幀差分
         self.prev_frames = deque(maxlen=config.max_prev_frames_fmo)
-        
-        # 背景模型用於適應光照變化
-        self.background_subtractor = cv2.createBackgroundSubtractorMOG2(
-            history=20, varThreshold=50, detectShadows=False
-        )
         
         # 自適應閾值歷史，用於動態調整檢測靈敏度
         self.threshold_history = deque(maxlen=10)
@@ -93,20 +87,17 @@ class FMODetector:
     def detect_motion(self) -> Optional[np.ndarray]:
         """偵測運動物體並返回二值化遮罩
         
-        這是FMO檢測的核心函數，結合多種先進技術實現高精度的快速運動物體檢測：
+        這是FMO檢測的核心函數：
         
         處理流程：
-        1. 多幀差分檢測：使用連續幀和跳躍幀的差分，增強對快速運動的敏感性
-        2. 背景建模：使用MOG2背景減除器適應光照變化和背景干擾
-        3. 運動遮罩融合：結合差分檢測和背景建模的結果
-        4. 自適應閾值：根據當前幀的亮度和對比度動態調整檢測閾值
-        5. 形態學處理：針對桌球大小優化的去噪和連接操作
+        1. 幀差檢測：最近三幀的兩個差分取交集，得到中間幀的球體位置
+        2. 自適應閾值：根據當前幀的亮度和對比度動態調整檢測閾值
+        3. 形態學處理：針對桌球大小優化的去噪和連接操作
         
         技術特點：
         - 支持不同光照條件的自動適應
         - 針對小目標（桌球）的特殊優化
         - 實時檢測品質評估
-        - Apple Silicon GPU加速支持
         
         Returns:
             Optional[np.ndarray]: 運動物體的二值化遮罩，白色區域為檢測到的運動物體。
@@ -120,19 +111,10 @@ class FMODetector:
         if len(self.prev_frames) < 3:
             return None
         
-        current_frame = self.prev_frames[-1]
-        
-        # 方法1: 多幀差分檢測快速運動
-        motion_mask_diff = self._multi_frame_difference()
-        
-        # 方法2: 背景建模檢測持續運動
-        motion_mask_bg = self.background_subtractor.apply(current_frame)
-        
-        # 結合兩種方法，取並集以捕捉更多運動
-        combined_mask = cv2.bitwise_or(motion_mask_diff, motion_mask_bg)
+        motion_mask = self._multi_frame_difference()
         
         # 自適應二值化，根據幀品質調整閾值
-        refined_mask = self._adaptive_thresholding(combined_mask)
+        refined_mask = self._adaptive_thresholding(motion_mask)
         
         # 形態學處理，針對桌球大小優化
         final_mask = self._morphological_processing(refined_mask)
@@ -143,30 +125,9 @@ class FMODetector:
         return final_mask
     
     def _multi_frame_difference(self) -> np.ndarray:
-        """多幀差分檢測，提高對快速運動物體的敏感性"""
-        frames = list(self.prev_frames)
-        n_frames = len(frames)
-        
-        if n_frames < 3:
-            return np.zeros_like(frames[0])
-        
-        # 計算多個幀差並取最大值
-        diff_masks = []
-        
-        # 連續幀差
-        for i in range(n_frames - 1):
-            diff = cv2.absdiff(frames[i], frames[i + 1])
-            diff_masks.append(diff)
-        
-        # 跨幀差（檢測更快速的運動）
-        if n_frames >= 4:
-            skip_diff = cv2.absdiff(frames[-4], frames[-1])
-            diff_masks.append(skip_diff)
-        
-        # 取所有差分的最大值
-        motion_mask = np.maximum.reduce(diff_masks)
-        
-        return motion_mask
+        """最近兩個幀差的交集：只有中間幀的球體位置在兩個差分中都有變化"""
+        first, middle, last = list(self.prev_frames)[-3:]
+        return cv2.bitwise_and(cv2.absdiff(first, middle), cv2.absdiff(middle, last))
     
     def _adaptive_thresholding(self, motion_mask: np.ndarray) -> np.ndarray:
         """自適應閾值處理，根據幀品質動態調整"""
@@ -236,17 +197,3 @@ class FMODetector:
         motion_score = 1.0 - min(1.0, self.frame_stats['motion_density'] * 5)
         
         return (brightness_score + contrast_score + motion_score) / 3.0
-    
-    def reset(self) -> None:
-        """重置偵測器狀態"""
-        self.prev_frames.clear()
-        self.threshold_history.clear()
-        self.adaptive_threshold = self.config.threshold_value_fmo
-        self.background_subtractor = cv2.createBackgroundSubtractorMOG2(
-            history=20, varThreshold=50, detectShadows=False
-        )
-        self.frame_stats = {
-            'brightness_mean': 0,
-            'contrast_std': 0,
-            'motion_density': 0
-        }

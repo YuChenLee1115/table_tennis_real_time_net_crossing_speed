@@ -9,7 +9,6 @@ import numpy as np
 from typing import List, Tuple, Optional, Dict, Any
 from collections import deque
 from dataclasses import dataclass
-import time
 
 
 @dataclass
@@ -47,7 +46,7 @@ class TrajectoryManager:
         
         # 主軌跡存儲
         self.trajectory = deque(maxlen=max_points)
-        self.smoothed_trajectory = deque(maxlen=max_points)
+        self.smoothed_trajectory = deque(maxlen=max_points)  # 僅供繪圖
         
         # 軌跡狀態
         self.current_detection_id = 0
@@ -75,7 +74,6 @@ class TrajectoryManager:
             'predictions_made': 0,
             'interpolations_made': 0,
             'outliers_filtered': 0,
-            'average_velocity': 0.0,
             'trajectory_quality': 0.0
         }
     
@@ -140,9 +138,8 @@ class TrajectoryManager:
         """
         self.missing_detection_count += 1
         
-        # 如果遺漏太多，停用軌跡
+        # 如果遺漏太多，停止預測；軌跡由超時機制重置
         if self.missing_detection_count > self.max_missing_detections:
-            self.trajectory_active = False
             return None
         
         # 嘗試預測下一個位置
@@ -156,37 +153,6 @@ class TrajectoryManager:
             self._update_smoothed_trajectory(predicted_point)
             
         return predicted_point
-    
-    def get_current_velocity(self) -> Tuple[float, float]:
-        """獲取當前速度向量
-        
-        Returns:
-            (vx, vy) 速度向量 (像素/秒)
-        """
-        if len(self.smoothed_trajectory) < 2:
-            return (0.0, 0.0)
-        
-        recent_points = list(self.smoothed_trajectory)[-3:]
-        
-        # 計算平均速度
-        velocities_x = []
-        velocities_y = []
-        
-        for i in range(1, len(recent_points)):
-            dt = recent_points[i].timestamp - recent_points[i-1].timestamp
-            if dt > 0:
-                vx = (recent_points[i].x - recent_points[i-1].x) / dt
-                vy = (recent_points[i].y - recent_points[i-1].y) / dt
-                velocities_x.append(vx)
-                velocities_y.append(vy)
-        
-        if velocities_x:
-            avg_vx = np.mean(velocities_x)
-            avg_vy = np.mean(velocities_y)
-            self.stats['average_velocity'] = math.hypot(avg_vx, avg_vy)
-            return (avg_vx, avg_vy)
-        
-        return (0.0, 0.0)
     
     def get_trajectory_quality(self) -> float:
         """評估軌跡品質
@@ -223,11 +189,12 @@ class TrajectoryManager:
         self.stats['trajectory_quality'] = quality
         return quality
     
-    def get_trajectory_points(self, smoothed: bool = True, 
+    def get_trajectory_points(self, current_timestamp: float, smoothed: bool = True, 
                             max_age_s: Optional[float] = None) -> List[TrajectoryPoint]:
         """獲取軌跡點列表
         
         Args:
+            current_timestamp: 當前幀的時間戳（與軌跡點使用同一時鐘）
             smoothed: 是否返回平滑後的軌跡
             max_age_s: 最大年齡限制（秒）
             
@@ -239,9 +206,8 @@ class TrajectoryManager:
         if max_age_s is None:
             return list(source_trajectory)
         
-        current_time = time.time()
         return [p for p in source_trajectory 
-                if (current_time - p.timestamp) <= max_age_s]
+                if (current_timestamp - p.timestamp) <= max_age_s]
     
     def get_recent_positions(self, count: int = 10) -> List[Tuple[float, float, float]]:
         """獲取最近的位置點（用於相容性）
@@ -249,7 +215,7 @@ class TrajectoryManager:
         Returns:
             [(x, y, timestamp), ...] 格式的位置列表
         """
-        points = list(self.smoothed_trajectory)[-count:]
+        points = list(self.trajectory)[-count:]
         return [(p.x, p.y, p.timestamp) for p in points]
     
     def interpolate_missing_segment(self, start_point: TrajectoryPoint, 
@@ -305,26 +271,6 @@ class TrajectoryManager:
         
         recent_points = list(self.trajectory)[-5:]
         
-        # 位置異常值檢測
-        positions = [(p.x, p.y) for p in recent_points]
-        if len(positions) >= 2:
-            distances = [math.hypot(positions[i][0] - positions[i-1][0],
-                                  positions[i][1] - positions[i-1][1])
-                        for i in range(1, len(positions))]
-            
-            if distances:
-                avg_distance = np.mean(distances)
-                std_distance = np.std(distances)
-                
-                current_distance = math.hypot(
-                    new_point.x - recent_points[-1].x,
-                    new_point.y - recent_points[-1].y
-                )
-                
-                threshold = avg_distance + self.outlier_threshold_factor * std_distance
-                if current_distance > threshold:
-                    return True
-        
         # 速度異常值檢測
         if len(recent_points) >= 2:
             recent_speeds = [math.hypot(p.velocity_x, p.velocity_y) for p in recent_points[-3:]]
@@ -332,7 +278,8 @@ class TrajectoryManager:
             
             if recent_speeds:
                 avg_speed = np.mean(recent_speeds)
-                std_speed = np.std(recent_speeds)
+                # 等速時標準差接近 0，以平均速度的 20% 作為最小容許變化
+                std_speed = max(np.std(recent_speeds), 0.2 * avg_speed)
                 
                 if std_speed > 0:
                     z_score = abs(current_speed - avg_speed) / std_speed
@@ -343,11 +290,11 @@ class TrajectoryManager:
     
     def _predict_next_position(self, timestamp: float) -> Optional[TrajectoryPoint]:
         """預測下一個軌跡點位置"""
-        if len(self.smoothed_trajectory) < self.min_points_for_prediction:
+        if len(self.trajectory) < self.min_points_for_prediction:
             return None
         
         # 使用最近的幾個點進行預測
-        recent_points = list(self.smoothed_trajectory)[-5:]
+        recent_points = list(self.trajectory)[-5:]
         
         # 計算平均速度和加速度
         velocities = []
@@ -518,6 +465,5 @@ class TrajectoryManager:
             'predictions_made': 0,
             'interpolations_made': 0,
             'outliers_filtered': 0,
-            'average_velocity': 0.0,
             'trajectory_quality': 0.0
         }

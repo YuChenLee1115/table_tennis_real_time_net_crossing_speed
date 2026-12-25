@@ -6,10 +6,6 @@
 
 import argparse
 import sys
-import os
-
-# 添加src路徑到Python路徑
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), 'src'))
 
 from src.core.config import create_default_config
 from src.core.tracker import TableTennisTracker
